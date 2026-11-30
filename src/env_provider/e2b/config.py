@@ -187,6 +187,17 @@ class Config:
     ccl_granularity: str = "auto"
     ccl_total_count: int = 24
     ccl_vcpus_per_ccl: int = 16
+    # Optional cgroup-v1 cpuset root (e.g. /sys/fs/cgroup/cpuset/aenv) for
+    # full per-sandbox NUMA binding: ccl_bind then moves each firecracker into
+    # ``<root>/numa<N>`` (cpuset.cpus = the node's CPUs, cpuset.mems = the node,
+    # cpuset.memory_migrate = 1) instead of only setting CPU affinity, so guest
+    # RAM -- including pages faulted before the bind -- lives on the sandbox's
+    # node too. ccl_granularity is ignored in this mode (a memory bind is
+    # node-granular; sub-node domains would share one child and re-confine each
+    # other). The deployment is expected to start the AENV server inside
+    # ``<root>`` (cpuset.cpus/mems = the whole allowed set); this caps the
+    # round-robin to that set even when it was not. Empty -> affinity-only.
+    ccl_cpuset_root: str | None = None
 
     # AENV snapshot dir override. When set, the AenvProvider stats
     # ``<snapshot_dir>/<sandbox_id>/`` for per-pause overlaybd snapshot sizes.
@@ -202,16 +213,13 @@ class Config:
 
     # AENV-only Firecracker CPU pinning for cold-start trajectory perf
     # measurement. Comma-separated host CPU list, e.g. "2,3" for a 2-vCPU
-    # sandbox. None -> no pinning. Discovery (pgrep) + pin (taskset) run on the
-    # AENV server host; when the bench runs remotely, set pin_cmd_prefix to
-    # "ssh user@host" so the commands reach the server. Pin failure fails the
-    # sandbox create (so a --create-only aborts before any stress runs on an
-    # unpinned FC). Honored ONLY from the ``aenv:`` block: cloud e2b sandboxes
-    # run on e2b's infrastructure (no host-level FC pid to pin), so from_raw
-    # force-clears these for the e2b block. See
-    # SandboxManager._pin_and_verify_fc.
+    # sandbox. None -> no pinning. The AenvProvider post-create pass resolves
+    # the FC pid via MMDS instanceID (= sandbox_id) and pins every thread
+    # (fail-closed: a failed pin kills the sandbox). Honored ONLY from the
+    # ``aenv:`` block: cloud e2b sandboxes run on e2b's infrastructure (no
+    # host-level FC pid to pin), so from_raw force-clears it for the e2b
+    # block. See AenvProvider._pin_fc.
     pin_cpus: str | None = None
-    pin_cmd_prefix: str = ""  # "" = local, "ssh user@host" = remote AENV server
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any], block: str = "e2b") -> Config:
@@ -245,14 +253,14 @@ class Config:
             # FC CPU pinning is an aenv-block-only knob. Cloud e2b sandboxes run
             # on e2b's infrastructure (no host-side firecracker pid to pin), so
             # force-clear whenever the e2b block is read; the aenv provider
-            # reads its own block (block="aenv") and honors the keys. Mirror of
+            # reads its own block (block="aenv") and honors the key. Mirror of
             # the numa_bind force-clear for aenv, reversed.
             pin_cpus=backend.get("pin_cpus") if block == "aenv" else None,
-            pin_cmd_prefix=backend.get("pin_cmd_prefix", "") if block == "aenv" else "",
             ccl_bind=bool(backend.get("ccl_bind", False)),
             ccl_granularity=str(backend.get("ccl_granularity") or "auto").lower(),
             ccl_total_count=backend.get("ccl_total_count", 24),
             ccl_vcpus_per_ccl=backend.get("ccl_vcpus_per_ccl", 16),
+            ccl_cpuset_root=backend.get("ccl_cpuset_root") or None,
         )
 
     def setup_e2b_env(self) -> None:
