@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from env_provider.agentsandbox.config import Config
 
 
@@ -37,14 +39,14 @@ class TestConfigFromRaw:
         assert cfg.ready_timeout == 600
         assert cfg.sandbox_ttl == 3600
 
-    def test_missing_block_uses_defaults(self):
-        cfg = Config.from_raw({})
+    def test_minimal_block_uses_defaults(self):
+        cfg = Config.from_raw({"agentsandbox": {"sandbox_group": "sg-k8s"}})
         assert cfg.kubeconfig == ""  # defer to the kubernetes client's defaults
         assert cfg.context == ""
         assert cfg.namespace == "default"
         assert cfg.template == "python:3.11"
         assert cfg.container_prefix == "agentsbx"
-        assert cfg.sandbox_group == ""  # required at create -- fail fast there
+        assert cfg.sandbox_group == "sg-k8s"
         assert cfg.resources is None
         assert cfg.runtime_class_name == ""
         assert cfg.image_pull_policy == ""
@@ -52,7 +54,38 @@ class TestConfigFromRaw:
         assert cfg.ready_timeout == 300
         assert cfg.sandbox_ttl == 86400
 
-    def test_empty_block_uses_defaults(self):
-        cfg = Config.from_raw({"agentsandbox": {}})
-        assert cfg.sandbox_group == ""
+    def test_missing_sandbox_group_raises(self):
+        # Required and validated at config load: an empty group made the
+        # ownership selector ``managed_by=bench-core,sandbox_group=`` (400 from
+        # the API server) and --cleanup silently killed nothing.
+        with pytest.raises(ValueError, match="sandbox_group"):
+            Config.from_raw({})
+
+    def test_empty_block_raises(self):
+        with pytest.raises(ValueError, match="sandbox_group"):
+            Config.from_raw({"agentsandbox": {}})
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["", "has space", "bad,value", "bad=value", "-leading", "trailing-", "a" * 64, "slash/in/name"],
+    )
+    def test_invalid_sandbox_group_raises(self, bad):
+        with pytest.raises(ValueError, match="sandbox_group"):
+            Config.from_raw({"agentsandbox": {"sandbox_group": bad}})
+
+    def test_null_string_fields_fall_back_to_defaults(self):
+        cfg = Config.from_raw(
+            {
+                "agentsandbox": {
+                    "sandbox_group": "sg-k8s",
+                    "namespace": None,
+                    "template": None,
+                    "container_prefix": None,
+                    "kubeconfig": None,
+                }
+            }
+        )
         assert cfg.namespace == "default"
+        assert cfg.template == "python:3.11"
+        assert cfg.container_prefix == "agentsbx"
+        assert cfg.kubeconfig == ""

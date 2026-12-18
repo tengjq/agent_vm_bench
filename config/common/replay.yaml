@@ -49,7 +49,6 @@ sandboxsched:
   # resource: {cpu: "1", memory: "2Gi"}; api_key only if the server enables auth
   # (env.OPEN_SANDBOX_API_KEY, or $OPEN_SANDBOX_API_KEY in the shell).
 
-
 docker:
   image: "ubuntu-openclaw-coding-python:24.04-arm64"
   container_prefix: "oc-replay"

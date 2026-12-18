@@ -74,6 +74,26 @@ pip install -e ".[cubesandbox]"       # --provider cubesandbox
 > `pyproject.toml` 已 pin `e2b==2.46.0`,直接 `pip install -e .` 即带上;不要把版本浮动越过它。
 > e2b 云端不受影响,仅 AENV 服务端需等其跟进新 API 形状后才能放开。
 >
+**AgentSandbox(Kubernetes)前置条件。** `--provider agentsandbox` 通过 `kubernetes` 客户端
+(`agentsandbox` extra)驱动 kubernetes-sigs/agent-sandbox 的 `Sandbox` CRD
+(`agents.x-k8s.io/v1beta1`),命令走 API server 的 pod-exec 流:
+
+- **集群**: 已安装 agent-sandbox controller 的 Kubernetes 集群(helm chart / release 清单;
+  CRD `sandboxes.agents.x-k8s.io` + `sandboxtemplates` / `sandboxwarmpools` / `sandboxclaims.extensions.agents.x-k8s.io`)。
+- **接入**: `agentsandbox.kubeconfig` / `context`(留空回落 `$KUBECONFIG` / `~/.kube/config`、当前 context)
+  与 `namespace`(默认 `default`)。
+- **所有权**: `sandbox_group` 必填且须是合法的 Kubernetes label 值 —— 每个 Sandbox CR 打
+  `managed_by=bench-core` + `sandbox_group=<值>` 标签,`--cleanup` / `--detect` 按该选择器列沙箱
+  (共享 namespace 下不会把别的 fleet 卷进清理)。缺失/非法在配置加载时即报错。
+- **镜像**: `template` 是 pod 镜像。它必须在没有 TTY 的情况下保持运行 —— 默认 CMD 立即退出
+  的镜像(`python3`、`/bin/bash`)会 crash-loop;仓库自带的 replay 配置块已设
+  `container_command: ["sleep", "infinity"]`。无 tag / `:latest` 且已预载到节点的镜像需设
+  `image_pull_policy: "IfNotPresent"`(kubelet 对无 tag 镜像默认 Always)。
+- **TTL**: `sandbox_ttl`(默认 86400 秒 = 24 小时)写入 `spec.shutdownTime` +
+  `shutdownPolicy: Delete`,清理失败的 fleet 由 controller 兜底回收。
+- **能力**: exec-only + `EphemeralCapable`;无 `LifecycleCapable`(CRD 的 `Suspended` 只杀 pod
+  留卷,不是内存快照)。
+
 > 验证安装:`bench-core --provider fake --config config/common/browser.yaml --create-only -n 1`
 > 能跑通即内核 + CLI + 配置解析全部就绪(fake 不需要任何 SDK)。
 

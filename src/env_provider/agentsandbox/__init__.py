@@ -36,7 +36,6 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Mapping
-from typing import Any
 
 from bench_core.config import KernelConfig
 from env_provider import (
@@ -170,13 +169,10 @@ class AgentSandboxProvider(EnvironmentProvider):
         state = self.manager.sandbox_states.get(inst.index)
         if state is None or state.sandbox_obj is None:
             raise RuntimeError(f"No agentsandbox handle for sandbox index {inst.index}")
-        if timeout is None:
-            return self._exec(state, command, cwd=cwd, env=env)
-        # The k8s exec stream is a blocking call; run it in a worker thread and
-        # raise on timeout so the kernel's runners can classify the failure
-        # (they catch Exception and match "timed out") -- same watchdog as the
-        # docker adapter.
-        return self._exec_with_timeout(state, command, timeout, cwd=cwd, env=env)
+        # ``timeout`` flows straight into pod_exec: the side that owns the
+        # stream enforces one monotonic budget over connect+reads, closes the
+        # stream on expiry and raises TimeoutError (no orphaned worker/stream).
+        return self._exec(state, command, timeout=timeout, cwd=cwd, env=env)
 
     # ------------------------------------------------------------------ ephemeral (EphemeralCapable)
     def create_one(
@@ -263,41 +259,18 @@ class AgentSandboxProvider(EnvironmentProvider):
 
     # ------------------------------------------------------------------ internals
     def _exec(
-        self, state: SandboxState, command: str, *, cwd: str | None = None, env: dict[str, str] | None = None
-    ) -> CommandResult:
-        exit_code, stdout, stderr = self.manager.pod_exec(
-            str(state.sandbox_obj), command, timeout=None, cwd=cwd, env=env
-        )
-        return CommandResult(exit_code=exit_code, stdout=stdout, stderr=stderr)
-
-    def _exec_with_timeout(
         self,
         state: SandboxState,
         command: str,
-        timeout: int,
         *,
+        timeout: int | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> CommandResult:
-        box: dict[str, Any] = {}
-
-        def _worker() -> None:
-            try:
-                box["result"] = self._exec(state, command, cwd=cwd, env=env)
-            except Exception as exc:  # noqa: BLE001 - surfaced to the caller below
-                box["error"] = exc
-
-        worker = threading.Thread(target=_worker, daemon=True)
-        worker.start()
-        worker.join(timeout)
-        if worker.is_alive():
-            # The pod-side process may keep running (the exec stream is not
-            # interruptible from the host); the benchmark's consecutive-failure
-            # handling marks such a sandbox offline anyway.
-            raise TimeoutError(f"agentsandbox exec timed out after {timeout}s: {command[:80]}")
-        if "error" in box:
-            raise box["error"]
-        return box["result"]
+        exit_code, stdout, stderr = self.manager.pod_exec(
+            str(state.sandbox_obj), command, timeout=timeout, cwd=cwd, env=env
+        )
+        return CommandResult(exit_code=exit_code, stdout=stdout, stderr=stderr)
 
 
 def from_config(kernel_config: KernelConfig, config: Config, stop_event: threading.Event) -> AgentSandboxProvider:
@@ -319,5 +292,5 @@ def build_provider(config: KernelConfig, raw_config: dict) -> AgentSandboxProvid
     backend knobs from the agentsandbox Config.
     """
     stop_event = threading.Event()
-    agentsandbox_config = Config.from_raw(raw_config) if raw_config else Config()
+    agentsandbox_config = Config.from_raw(raw_config or {})
     return from_config(config, agentsandbox_config, stop_event)

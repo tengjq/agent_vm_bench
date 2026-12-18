@@ -52,7 +52,6 @@ Known simplifications (measured, not assumed away):
   though per-trajectory run counts are preserved. Single-template (the oversub
   default) is exactly faithful.
 """
-
 from __future__ import annotations
 
 import copy

@@ -47,6 +47,28 @@ pip install e2b       # --provider e2b
 pip install docker    # --provider docker
 ```
 
+**AgentSandbox (Kubernetes) prerequisites.** `--provider agentsandbox` drives the
+kubernetes-sigs/agent-sandbox `Sandbox` CRD (`agents.x-k8s.io/v1beta1`) through the `kubernetes`
+client (the `agentsandbox` extra) and execs via API-server pod-exec streams:
+
+- **Cluster**: a Kubernetes cluster with the agent-sandbox controller installed (helm chart /
+  release manifests of `kubernetes-sigs/agent-sandbox`; CRDs `sandboxes.agents.x-k8s.io` +
+  `sandboxtemplates` / `sandboxwarmpools` / `sandboxclaims.extensions.agents.x-k8s.io`).
+- **Access**: `agentsandbox.kubeconfig` / `context` (empty falls back to `$KUBECONFIG` /
+  `~/.kube/config`, current context) and `namespace` (default `default`).
+- **Ownership**: `sandbox_group` is REQUIRED and must be a valid Kubernetes label value — every
+  Sandbox CR is labeled `managed_by=bench-core` + `sandbox_group=<value>`, and `--cleanup` /
+  `--detect` list through that selector (a shared namespace never pulls other fleets into a
+  kill). A missing or invalid group fails at config load.
+- **Image**: `template` is the pod image. It must stay up without a TTY — images whose default
+  CMD exits immediately (`python3`, `/bin/bash`) crash-loop; the shipped replay blocks set
+  `container_command: ["sleep", "infinity"]`. Set `image_pull_policy: "IfNotPresent"` for
+  untagged/`:latest` images preloaded into the node (kubelet defaults to Always).
+- **TTL**: `sandbox_ttl` (default 86400 s = 24 h) writes `spec.shutdownTime` with
+  `shutdownPolicy: Delete`, so a fleet whose cleanup failed is reclaimed by the controller.
+- **Capabilities**: exec-only + `EphemeralCapable`; no `LifecycleCapable` (the CRD's `Suspended`
+  operating mode tears the pod down and keeps only volumes — not a memory snapshot).
+
 > Verify in one command (no SDK): `bench-core --provider fake --config config/common/browser.yaml --create-only -n 1`
 > — if it runs, the kernel + CLI + config parse are all ready.
 

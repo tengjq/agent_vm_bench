@@ -31,7 +31,7 @@ import logging
 import shlex
 import time
 from datetime import datetime, timedelta, timezone
-from threading import Event
+from threading import Event, Lock
 from typing import Any
 
 try:
@@ -127,6 +127,12 @@ class SandboxManager(BaseSandboxManager):
         core, custom = self._build_clients()
         self.core = core
         self.custom = custom
+        # Serializes the connect phase of pod-exec streams: the kubernetes
+        # SDK's stream() swaps the shared api_client's call_api method for the
+        # WebSocket transport and restores it when the connect returns, so two
+        # overlapping connects on self.core would clobber each other. The lock
+        # covers only the connect; the stream reads run in parallel.
+        self._stream_lock = Lock()
 
     def _build_clients(self) -> tuple[Any, Any]:
         """Load the kubeconfig + build the API clients.
@@ -175,7 +181,15 @@ class SandboxManager(BaseSandboxManager):
         if not self.config.sandbox_group:
             err = "sandbox_group is required (Sandbox ownership labels); set it under the agentsandbox: block"
             state.creation_metrics.create_ready_time = time.time()
-            return {"success": False, "create_elapsed": 0.0, "error": err, "template": resolved}
+            state.creation_metrics.create_elapsed = (
+                state.creation_metrics.create_ready_time - state.creation_metrics.submit_time
+            )
+            return {
+                "success": False,
+                "create_elapsed": state.creation_metrics.create_elapsed,
+                "error": err,
+                "template": resolved,
+            }
 
         name = str(state.sandbox_obj)
         try:
@@ -202,9 +216,12 @@ class SandboxManager(BaseSandboxManager):
             }
         except Exception as e:
             state.creation_metrics.create_ready_time = time.time()
+            state.creation_metrics.create_elapsed = (
+                state.creation_metrics.create_ready_time - state.creation_metrics.submit_time
+            )
             return {
                 "success": False,
-                "create_elapsed": 0.0,
+                "create_elapsed": state.creation_metrics.create_elapsed,
                 "error": str(e),
                 "template": resolved,
             }
@@ -229,13 +246,34 @@ class SandboxManager(BaseSandboxManager):
         return self._external_id(listed)
 
     def _kill_one(self, state: SandboxState) -> None:
+        """Delete the Sandbox CR owned by this state, refusing foreign namesakes.
+
+        The CR name is derived from the container prefix, so a state whose
+        create was refused for foreign ownership labels still carries a name --
+        without the same ownership check ``_delete_stale`` does,
+        ``cleanup_all`` would delete the other fleet's CR. 404 = already gone
+        (idempotent kill).
+        """
+        name = str(state.sandbox_obj)
+        try:
+            existing = self._get(name)
+        except ApiException as e:
+            if e.status == 404:
+                return
+            raise
+        labels = (existing.get("metadata") or {}).get("labels") or {}
+        if (
+            labels.get(LABEL_MANAGED_BY) != _MANAGED_BY_VALUE
+            or labels.get(LABEL_SANDBOX_GROUP) != self.config.sandbox_group
+        ):
+            raise RuntimeError(f"Sandbox '{name}' exists with foreign ownership labels {labels}; refusing to delete it")
         try:
             self.custom.delete_namespaced_custom_object(
                 group=SANDBOX_API_GROUP,
                 version=SANDBOX_API_VERSION,
                 namespace=self.config.namespace,
                 plural=SANDBOX_PLURAL,
-                name=str(state.sandbox_obj),
+                name=name,
             )
         except ApiException as e:
             if e.status != 404:
@@ -296,6 +334,28 @@ class SandboxManager(BaseSandboxManager):
                 raise
             # The CR vanished between the GET and the DELETE (controller
             # expiry, concurrent cleanup) -- nothing left to replace.
+        # A CR with a finalizer stays in Terminating until the controller lets
+        # it go; creating the same name before that 409s.
+        self._wait_gone(name)
+
+    def _wait_gone(self, name: str) -> None:
+        """Poll until the CR name is free again after a delete (bounded).
+
+        DELETE is asynchronous: with a finalizer (the controller owns a pod)
+        the CR stays in Terminating and an immediate create returns 409. Wait
+        for the 404 up to ``ready_timeout`` before reusing the name.
+        """
+        deadline = time.monotonic() + self.config.ready_timeout
+        while True:
+            try:
+                self._get(name)
+            except ApiException as e:
+                if e.status == 404:
+                    return
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Sandbox '{name}' still present after delete ({self.config.ready_timeout}s)")
+            time.sleep(_POLL_INTERVAL)
 
     def _sandbox_body(self, name: str, image: str) -> dict[str, Any]:
         """Build the Sandbox CR body (pod spec + server-side TTL)."""
@@ -430,34 +490,45 @@ class SandboxManager(BaseSandboxManager):
         Returns ``(exit_code, stdout, stderr)``. The k8s exec stream has no
         cwd/env kwargs, so commands are wrapped the same way the docker
         adapter wraps them (``cd`` + env prefix, both shell-quoted).
-        ``timeout`` bounds the WHOLE session: the connect request gets
-        ``_request_timeout`` (which on the real client only bounds the
-        websocket connect, not the stream) and the read loop enforces a
-        monotonic deadline. None = unbounded -- kernel-facing adapter execs
-        run under their own watchdog thread instead.
+        ``timeout`` is one monotonic budget covering the WHOLE session: the
+        connect gets ``_request_timeout`` (bounds the websocket connect on the
+        real client) and the read loop spends only the remaining budget
+        (``update(timeout=remaining)``), so a wedged-but-open stream raises
+        TimeoutError and its stream is closed in the ``finally``. None =
+        unbounded.
         """
         wrapped = wrap_command(command, cwd=cwd, env=env)
-        request = k8s_stream(
-            self.core.connect_get_namespaced_pod_exec,
-            pod_name,
-            self.config.namespace,
-            container=self.config.pod_container or None,
-            command=["/bin/sh", "-c", wrapped],
-            stderr=True,
-            stdout=True,
-            stdin=False,
-            tty=False,
-            _preload_content=False,
-            **({"_request_timeout": timeout} if timeout else {}),
-        )
         deadline = time.monotonic() + timeout if timeout else None
+        with self._stream_lock:
+            # stream() swaps the shared api_client's request method for the
+            # WebSocket transport and restores it when the connect returns;
+            # overlapping connects on the shared client would restore each
+            # other's method. Lock the connect only -- reads stay parallel.
+            request = k8s_stream(
+                self.core.connect_get_namespaced_pod_exec,
+                pod_name,
+                self.config.namespace,
+                container=self.config.pod_container or None,
+                command=["/bin/sh", "-c", wrapped],
+                stderr=True,
+                stdout=True,
+                stdin=False,
+                tty=False,
+                _preload_content=False,
+                **({"_request_timeout": timeout} if timeout else {}),
+            )
         stdout = ""
         stderr = ""
         try:
             while request.is_open():
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"exec stream did not finish within {timeout}s: {command[:80]}")
-                request.update(timeout=_POLL_INTERVAL)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"exec stream did not finish within {timeout}s: {command[:80]}")
+                    wait = min(_POLL_INTERVAL, remaining)
+                else:
+                    wait = _POLL_INTERVAL
+                request.update(timeout=wait)
                 if request.peek_stdout():
                     stdout += request.read_stdout()
                 if request.peek_stderr():

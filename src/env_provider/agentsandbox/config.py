@@ -22,8 +22,27 @@ is dataclass work only); the manager guards its import.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
+
+# Kubernetes label value: <= 63 chars, alphanumeric + '-', '_', '.', starting
+# and ending alphanumeric. sandbox_group is a label value AND part of the
+# ownership selector, so an invalid or empty value must fail here, not as a
+# raw ApiException at create -- an empty value made the selector
+# ``managed_by=bench-core,sandbox_group=`` (the API server rejects it), which
+# the base's cleanup_existing swallowed as "0 killed".
+_LABEL_VALUE_RE = re.compile(r"^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$")
+
+
+def _validate_sandbox_group(value: str) -> str:
+    if not value or len(value) > 63 or not _LABEL_VALUE_RE.match(value):
+        raise ValueError(
+            "agentsandbox sandbox_group is required and must be a valid Kubernetes label value "
+            "(<=63 chars: alphanumeric, '-', '_', '.'; must start and end alphanumeric) -- "
+            "set it under the agentsandbox: block"
+        )
+    return value
 
 
 @dataclass
@@ -47,7 +66,7 @@ class Config:
     # REQUIRED ownership tag: every Sandbox CR is labeled
     # ``managed_by=bench-core`` + ``sandbox_group=<this>`` at create, and
     # ``--cleanup`` / ``--detect`` listing scopes to the same pair. A missing
-    # group fails fast at create -- without the pair, listing on a shared
+    # group fails fast at config load -- without the pair, listing on a shared
     # namespace would surface (and --cleanup would kill) other fleets.
     sandbox_group: str = ""
 
@@ -91,21 +110,23 @@ class Config:
         """Build from the unified YAML's ``agentsandbox:`` block.
 
         Missing keys fall back to the dataclass defaults, so a minimal block
-        (just ``sandbox_group``) still loads.
+        (just ``sandbox_group``) still loads. ``sandbox_group`` is validated
+        here (required + a valid Kubernetes label value) so both the create
+        and the cleanup paths fail fast on a bad or missing value.
         """
         backend = raw.get("agentsandbox") or {}
         return cls(
-            kubeconfig=str(backend.get("kubeconfig", "") or ""),
-            context=str(backend.get("context", "") or ""),
-            namespace=str(backend.get("namespace", "default")),
-            template=str(backend.get("template", "python:3.11")),
-            container_prefix=str(backend.get("container_prefix", "agentsbx")),
-            sandbox_group=str(backend.get("sandbox_group", "")),
+            kubeconfig=str(backend.get("kubeconfig") or ""),
+            context=str(backend.get("context") or ""),
+            namespace=str(backend.get("namespace") or "default"),
+            template=str(backend.get("template") or "python:3.11"),
+            container_prefix=str(backend.get("container_prefix") or "agentsbx"),
+            sandbox_group=_validate_sandbox_group(str(backend.get("sandbox_group") or "")),
             resources=backend.get("resources"),
-            runtime_class_name=str(backend.get("runtime_class_name", "") or ""),
-            image_pull_policy=str(backend.get("image_pull_policy", "") or ""),
+            runtime_class_name=str(backend.get("runtime_class_name") or ""),
+            image_pull_policy=str(backend.get("image_pull_policy") or ""),
             container_command=backend.get("container_command"),
-            pod_container=str(backend.get("pod_container", "") or ""),
+            pod_container=str(backend.get("pod_container") or ""),
             ready_timeout=int(backend.get("ready_timeout", 300)),
             sandbox_ttl=int(backend.get("sandbox_ttl", 86400)),
         )

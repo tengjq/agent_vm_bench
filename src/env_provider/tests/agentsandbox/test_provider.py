@@ -9,7 +9,6 @@ kernel contract.
 from __future__ import annotations
 
 import importlib
-import time
 from threading import Event
 from unittest.mock import MagicMock
 
@@ -172,16 +171,18 @@ class TestExec:
         with pytest.raises(RuntimeError, match="No agentsandbox handle"):
             provider.exec(SandboxInstance(id="x", index=1), "true")
 
-    def test_exec_timeout_raises_timeout_error(self, provider):
+    def test_exec_timeout_flows_to_pod_exec(self, provider):
+        # The timeout is no longer enforced by a worker-join watchdog here:
+        # pod_exec owns the stream and enforces the budget (closing the stream
+        # on expiry), so exec must pass it straight through.
         st = _state(1)
         provider._manager.sandbox_states = {1: st}
+        provider._manager.pod_exec.side_effect = TimeoutError("exec stream did not finish within 1s: sleep 60")
 
-        def _slow(*args, **kwargs):  # noqa: ARG001
-            time.sleep(5)
-
-        provider._manager.pod_exec.side_effect = _slow
-        with pytest.raises(TimeoutError, match="timed out"):
+        with pytest.raises(TimeoutError, match="did not finish within 1s"):
             provider.exec(SandboxInstance(id="agentsbx-1", index=1), "sleep 60", timeout=1)
+
+        provider._manager.pod_exec.assert_called_once_with("agentsbx-1", "sleep 60", timeout=1, cwd=None, env=None)
 
 
 # ------------------------------------------------------------------ ephemeral
@@ -260,10 +261,10 @@ class TestBuildProvider:
         assert p._config.container_command == ["sleep", "infinity"]
         assert p._manager is None  # still lazy
 
-    def test_build_from_empty_raw(self):
-        p = build_provider(_kernel_config(), {})
-        assert isinstance(p, AgentSandboxProvider)
-        assert p._config.sandbox_group == ""  # fails fast at create, not build
+    def test_build_from_empty_raw_raises_for_sandbox_group(self):
+        # sandbox_group is validated at config load (required + k8s label value)
+        with pytest.raises(ValueError, match="sandbox_group"):
+            build_provider(_kernel_config(), {})
 
     def test_roster_entry_matches_module_class(self):
         from bench_core.bench import _PROVIDERS

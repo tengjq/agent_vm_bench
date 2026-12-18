@@ -14,6 +14,8 @@ entirely SDK-free, so they run wherever the rest of the suite runs.
 from __future__ import annotations
 
 import copy
+import threading
+import time
 from threading import Event
 
 import pytest
@@ -39,6 +41,7 @@ class _FakeCustom:
         self.delete_error: Exception | None = None
         self.auto_ready = auto_ready  # become Ready on create (skip the poll wait)
         self.finished_reason = finished_reason  # inject a terminal pod on create
+        self.finalizer = False  # DELETE leaves the object in Terminating (finalizer)
 
     def create_namespaced_custom_object(self, group, version, namespace, plural, body):
         name = body["metadata"]["name"]
@@ -75,6 +78,11 @@ class _FakeCustom:
         if name not in self.objects:
             raise manager_module.ApiException(status=404)
         self.deleted.append(name)
+        if self.finalizer:
+            # A finalizer keeps the CR in Terminating: the object stays visible
+            # (and the name is still taken -> a create would 409).
+            self.objects[name]["metadata"]["deletionTimestamp"] = "now"
+            return
         del self.objects[name]
 
 
@@ -295,6 +303,40 @@ class TestCreateSingle:
         assert "foreign ownership labels" in result["error"]
         assert custom.created == [] and custom.deleted == []
 
+    def test_recreate_waits_for_terminating_cr(self, monkeypatch):
+        # A finalizer keeps the old CR in Terminating after the DELETE; the
+        # recreate must wait until the name is free (GET 404) instead of 409ing.
+        monkeypatch.setattr(manager_module, "_POLL_INTERVAL", 0.02)
+        custom = _FakeCustom()
+        mgr, _ = _manager(monkeypatch, custom=custom, config=_config(ready_timeout=5))
+        _seed_cr(custom, "agentsbx-1")
+        original_delete = custom.delete_namespaced_custom_object
+
+        def _delete_then_release(group, version, namespace, plural, name):
+            original_delete(group=group, version=version, namespace=namespace, plural=plural, name=name)
+            threading.Timer(0.05, lambda: custom.objects.pop(name, None)).start()
+
+        custom.delete_namespaced_custom_object = _delete_then_release
+
+        result = mgr._create_single(mgr._new_state(1))
+
+        assert result["success"] is True
+        assert "agentsbx-1" in custom.objects
+        assert len(custom.created) == 1
+
+    def test_recreate_times_out_if_cr_never_terminates(self, monkeypatch):
+        monkeypatch.setattr(manager_module, "_POLL_INTERVAL", 0.02)
+        custom = _FakeCustom()
+        custom.finalizer = True
+        mgr, _ = _manager(monkeypatch, custom=custom, config=_config(ready_timeout=0.1))
+        _seed_cr(custom, "agentsbx-1")
+
+        result = mgr._create_single(mgr._new_state(1))
+
+        assert result["success"] is False
+        assert "still present after delete" in result["error"]
+        assert len(custom.created) == 0
+
     def test_missing_sandbox_group_fails_fast(self, monkeypatch):
         mgr, custom = _manager(monkeypatch, config=_config(sandbox_group=""))
         state = mgr._new_state(1)
@@ -314,6 +356,7 @@ class TestCreateSingle:
 
         assert result["success"] is False
         assert "finished: PodFailed" in result["error"]
+        assert result["create_elapsed"] > 0  # failure path records real elapsed too
 
     def test_ready_timeout_returns_failure(self, monkeypatch):
         custom = _FakeCustom(auto_ready=False)
@@ -393,11 +436,39 @@ class TestKill:
 
     def test_kill_one_other_error_raises(self, monkeypatch):
         custom = _FakeCustom()
+        _seed_cr(custom, "agentsbx-1")
         custom.delete_error = manager_module.ApiException(status=500)
         mgr, _custom = _manager(monkeypatch, custom=custom)
         state = mgr._new_state(1, external_id="agentsbx-1")
         with pytest.raises(manager_module.ApiException):
             mgr._kill_one(state)
+
+    def test_kill_one_refuses_foreign_owner(self, monkeypatch):
+        # _kill_one must not delete another fleet's CR that happens to carry
+        # the generated name (the ownership check mirrors _delete_stale).
+        mgr, custom = _manager(monkeypatch)
+        _seed_cr(custom, "agentsbx-1", group="sg-other")
+        with pytest.raises(RuntimeError, match="foreign ownership labels"):
+            mgr._kill_one(mgr._new_state(1, external_id="agentsbx-1"))
+        assert custom.deleted == []
+        assert "agentsbx-1" in custom.objects
+
+    def test_cleanup_all_does_not_delete_foreign_cr_after_refused_create(self, monkeypatch):
+        # Reproduces the reported bug: a create refused on a foreign-owned CR
+        # leaves the state holding that name; cleanup_all must not delete it.
+        mgr, custom = _manager(monkeypatch)
+        _seed_cr(custom, "agentsbx-1", group="sg-other")
+        state = mgr._new_state(1)
+        mgr._states[1] = state
+        result = mgr._create_single(state)
+        assert result["success"] is False
+        assert "foreign ownership labels" in result["error"]
+
+        mgr.cleanup_all()
+
+        assert custom.deleted == []
+        assert "agentsbx-1" in custom.objects  # the other fleet's CR survives
+        assert state.torn_down is False
 
     def test_cleanup_all_sets_killed_status(self, monkeypatch):
         mgr, custom = _manager(monkeypatch)
@@ -501,11 +572,50 @@ class TestPodExec:
     def test_pod_exec_timeout_bounds_hanging_stream(self, monkeypatch):
         # _request_timeout alone only bounds the websocket connect on the real
         # client; the read-loop deadline is what bounds a wedged-but-open
-        # stream (the probe/browser-helper callers have no outer watchdog).
+        # stream -- and the stream must be closed when the budget expires.
         mgr, _custom = _manager(monkeypatch)
-        _fake_stream(monkeypatch, _FakeStreamClient(hangs=True))
+        captured = _fake_stream(monkeypatch, _FakeStreamClient(hangs=True))
         with pytest.raises(TimeoutError, match="did not finish within 1s"):
             mgr.pod_exec("agentsbx-1", "sleep infinity", timeout=1)
+        assert captured["last_client"].close_called is True
+
+    def test_pod_exec_serializes_stream_connect(self, monkeypatch):
+        # The kubernetes SDK's stream() swaps the shared api_client's request
+        # method during the connect; overlapping connects must not interleave.
+        # Only the connect is serialized -- reads stay concurrent.
+        mgr, _custom = _manager(monkeypatch)
+        state = {"active": 0, "peak": 0}
+        guard = threading.Lock()
+
+        def _stream(fn, *args, **kwargs):  # noqa: ARG001
+            with guard:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.05)
+            with guard:
+                state["active"] -= 1
+            return _FakeStreamClient(returncode=0, stdout="ok")
+
+        monkeypatch.setattr(manager_module, "k8s_stream", _stream)
+        results: list[tuple] = []
+        errors: list[BaseException] = []
+
+        def _call() -> None:
+            try:
+                results.append(mgr.pod_exec("agentsbx-1", "true"))
+            except BaseException as exc:  # noqa: BLE001 - surfaced below
+                errors.append(exc)
+
+        workers = [threading.Thread(target=_call) for _ in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+        assert errors == []
+        assert len(results) == 4
+        assert all(r[0] == 0 for r in results)
+        assert state["peak"] == 1  # connects never overlapped
 
     def test_pod_exec_dropped_status_frame_raises_diagnosable(self, monkeypatch):
         mgr, _custom = _manager(monkeypatch)
