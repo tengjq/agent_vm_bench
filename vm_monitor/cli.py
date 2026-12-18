@@ -18,7 +18,7 @@ from .base import _discover_block_devices
 
 # Internal dependencies - all modules
 from .config import load_env_config, validate_and_prompt_missing
-from .capture.log_capture import DEFAULT_ROTATION_PERF_EVENTS, LogCapture
+from .capture.log_capture import DEFAULT_ROTATION_PERF_EVENTS, DEFAULT_UPROF_METRICS, LogCapture
 from .export.raw.report import build_host_resources_xlsx
 from .export.resource_report import export_to_excel, print_capture_summary
 from .export.svg import export_svg_reports
@@ -54,6 +54,10 @@ def _parse_rotation_intervals(spec: str, fallback: int) -> dict:
             result[tool] = max(1, int(val.strip()))
         except ValueError:
             logger.warning("--rotation-intervals: '%s' is not an int for tool '%s', skipping", val.strip(), tool)
+    # Carry the --rotation-interval fallback into the map: LogCapture's
+    # _resolve_rotation_intervals reads the reserved "_default" key and uses
+    # it for every tool omitted from the spec (documented behavior).
+    result["_default"] = fallback
     return result
 
 
@@ -92,6 +96,7 @@ COLLECTOR_FLAGS = [
     ("swap", "swap", "base"),
     ("host-mem-detail", "host_mem_detail", "base"),
     ("pressure", "pressure", "base"),
+    ("psi", "psi", "base"),
     ("numa-memory", "numa_memory", "base"),
     ("vm-total", "vm_total", "base"),
     ("disk", "disk", "base"),
@@ -138,6 +143,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
              VmRSS read (fc_rss_gb kept).
   --no-rss : skip per-VM RSS. The fc_rss_gb fleet column is omitted; PSS (and
              its fc_pss_gb column) unaffected.
+  --no-psi : skip the host PSI snapshot (/proc/pressure/{cpu,memory}).
+             host_psi_raw.csv is omitted; hosts without CONFIG_PSI skip
+             automatically (one warning, then silent).
   --no-ublk-daemon : skip uvm-ublk-daemon CPU tracking (Disk_IO col).
   --no-hostproc : skip user-specified host-process CPU/PSS tracking.
   --no-devkit-mem / --no-devkit-topdown : run only one devkit sub-tool.
@@ -262,6 +270,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=DEFAULT_ROTATION_PERF_EVENTS,
         help="Comma-separated perf stat events for --log-rotation (default: built-in set)",
+    )
+    parser.add_argument(
+        "--rotation-uprof-metrics",
+        type=str,
+        default=DEFAULT_UPROF_METRICS,
+        help="Comma-separated AMDuProfPcm metrics for --log-rotation's uprof slot "
+        "(default: built-in set; an empty value falls back to it)",
     )
     parser.add_argument(
         "--rotation-log-dir",
@@ -428,7 +443,11 @@ def main(argv=None):
     if args.enable_capture:
         print("\nLoading log collection configuration...")
         config = load_env_config()
-        config = validate_and_prompt_missing(config, non_interactive=args.auto_skip)
+        # uprof is a rotation-only slot: only validate UPROF_PATH (and warn)
+        # when --log-rotation can actually run it.
+        config = validate_and_prompt_missing(
+            config, non_interactive=args.auto_skip, check_uprof=bool(args.log_rotation)
+        )
 
     # Create appropriate Monitor instance based on --vmm argument
     if args.vmm == "qemu":
@@ -496,6 +515,7 @@ def main(argv=None):
             log_rotation=args.log_rotation,
             rotation_interval=rotation_interval,
             rotation_perf_events=args.rotation_perf_events,
+            rotation_uprof_metrics=args.rotation_uprof_metrics,
             rotation_log_dir=args.rotation_log_dir,
             stress_file=args.stress_file,
             rotation_tools=rotation_tools,

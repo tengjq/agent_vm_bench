@@ -99,8 +99,10 @@ UB_WATCH_PATH=/path/to/ub_watch
 # smap_bw（经 sudo 运行以访问 dmesg）
 SMAP_BW_PATH=/path/to/smap_bw.py
 
-# AMD uProf（仅 log-rotation 轮转使用；未配置则轮转跳过 uprof 槽）
-UPROF_PATH=/opt/AMDuProf_5.3-521/bin/AMDuProfPcm
+# AMD uProf（仅 log-rotation 轮转使用；未配置或路径无效时 WARN 并跳过该槽，不阻塞运行。
+# 指标可用 --rotation-uprof-metrics / monitor.log_rotation.uprof_metrics 覆盖，默认 memory,pipeline_util；
+# -O 指向每 turn 独立的 uprof/<stamp>/ 目录（stdout 日志与工具产物同目录，工具在其内自动生成 AMDuProfPcm-Timeseries_* 子目录）——原始产物，不做解析；每 turn 目录会随运行累积（磁盘紧张时请在两次运行之间清理））
+UPROF_PATH=/path/to/AMDuProfPcm
 
 # getfre 及其 YAML 配置
 GETFRE_PATH=/path/to/getfre
@@ -119,12 +121,13 @@ DEVKIT_CPU_RANGE=96-191
 | `KSYS_PATH` + `KSYS_CONFIG_PATH` | `ksys` | KSys sheet | **两者均必需** |
 | `UB_WATCH_PATH` | `ub_watch` | UBWatch sheets | 可选 |
 | `SMAP_BW_PATH` | `smap_bw` | SMAPBW sheets | 可选；sudo |
-| `UPROF_PATH` | `uprof`（轮转模式） | log_capture/uprof 日志 | 可选；仅 `--log-rotation`，未配置跳过该槽 |
+| `UPROF_PATH` | `uprof`（轮转模式） | `log_capture/uprof/<stamp>/`（日志 + 工具产物） | 可选；仅 `--log-rotation`，未配置或路径无效时 WARN 并跳过该槽（不提示、不阻塞） |
 | `GETFRE_PATH` + `GETFRE_CONFIG_PATH` | `getfre` | Getfre sheets | 可选；配置可从宿主机拓扑自动填充 |
 
 缺失路径的行为：
 - **`--auto-skip` / bench-core 自动 vm-monitor**：该工具被静默禁用，打印一条 `[WARN]`，运行继续。缺失工具的 sheet 在 `resource_report.xlsx` 中直接不存在——绝不会硬失败。
 - **交互模式（无 `--auto-skip`）**：vm_monitor 逐个提示输入缺失路径，`skip` 禁用，有效路径经 `python-dotenv` 写回 `.env`。
+- **`UPROF_PATH` 是例外**：两种模式下都不会提示输入——未配置或路径无效时降级为一条 `[WARN]`，跳过 uprof 轮转槽（运行继续）。
 
 ### getfre 配置（`getfre_config.yaml`）
 
@@ -142,7 +145,7 @@ numa_nodes: [0, 1]              # 省略则自动发现
 
 ## 日志采集工具 —— 精确调用
 
-`LogCapture`（[vm_monitor/log_capture.py](../../vm_monitor/log_capture.py)）将每个工具作为子进程启动（stdout+stderr → 各自的日志文件）。时长 `-d` 与间隔 `-i` 镜像 vm_monitor 的 `-t` / `-i`。
+`LogCapture`（[vm_monitor/log_capture.py](../../vm_monitor/capture/log_capture.py)）将每个工具作为子进程启动（stdout+stderr → 各自的日志文件）。时长 `-d` 与间隔 `-i` 镜像 vm_monitor 的 `-t` / `-i`。
 
 | 工具 | vm_monitor 运行的命令 | 输出日志 | xlsx sheet |
 |------|---------------------|----------|------------|
@@ -186,6 +189,7 @@ vm_monitor 通过扫描 `ksys.log` 标记来跟踪解析进度：
 | `--no-swap` | swap 用量 + swap-in/out | `Host resources` 的 swap 列 + `Swap usage` / `Swap cache` / `Swap in/out` 图 |
 | `--no-host-mem-detail` | cached/dirty/writeback | `Host resources` 的 Buffers/dirty/writeback 与 Anon/file-cache 列 |
 | `--no-pressure` | 页缓存压力 + iowait | `Host resources` 压力列 / `Page-cache pressure` / `Alloc stalls` 图 |
+| `--no-psi` | 主机 PSI（`/proc/pressure/{cpu,memory}`） | `host_psi_raw.csv`（无 CONFIG_PSI 主机告警一次后跳过） |
 | `--no-numa-memory` | 每 NUMA meminfo | `NUMA` sheet 内存列 / `numa_mem_raw.csv` |
 | `--no-vm-total` | 聚合 VM 内存 | `Host resources` 的 `vm_mem_gb` + `VM memory vs FC PSS` 图 |
 | `--no-disk` | 每设备磁盘 I/O（1s 子采样） | `Disk IO` sheet |
@@ -212,6 +216,7 @@ logs_<timestamp>/
 │   ├── host_mem_raw.csv  host_vmstat_raw.csv  host_cpu_raw.csv
 │   ├── host_percpu_raw.csv  numa_cpu_map.csv  numa_mem_raw.csv
 │   ├── vm_cpu_raw.csv  disk_io_raw.csv  ublk_cpu_raw.csv
+│   ├── host_psi_raw.csv    # 仅 CONFIG_PSI 主机生成（其余主机缺失）
 │   └── hostproc_cpu_raw.csv  api_state_raw.csv
 ├── disk_io.svg              # 深色主题 SVG 时序曲线
 ├── host_resources.svg
@@ -297,4 +302,4 @@ CLI 的 `--no-vm-monitor` 会短路关闭。缺失二进制/工具或锁目录�
 | 未检测到 VM | `--vmm` 选错，或 VM 进程尚未启动（压测同步模式仍在等待） |
 | 磁盘 I/O 全为 0 | `--disks` 过滤掉了物理设备，或窗口期内确无 I/O |
 
-完整指标定义（每个 sheet 的列 + `/proc`/`/sys` 来源与公式）见 [Metrics Reference](metrics-reference.md)。
+完整指标定义（每个 sheet 的列 + `/proc`/`/sys` 来源与公式）见 [Metrics Reference](../dev/metrics-reference.md)。

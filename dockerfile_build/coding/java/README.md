@@ -92,9 +92,10 @@ Round:     find read edit verify(peak) diff
 - **Repo**: `github.com/google/gson` at base_commit
   `7719e73a108c450666613c279bedaed724cd9cc9` (`google__gson-1014`).
 - **Toolchain**: JDK 11 + Maven, `openjdk-11-jdk` from Ubuntu 24.04.
-- **Toolchain pinned**: `openjdk-11-jdk=11.0.33+9-1ubuntu1~24.04.1`,
-  `maven=3.8.7-2`, `python3=3.12.3-0ubuntu2.1` (overridable via `ARG JDK_VER`
-  / `MAVEN_VER` / `PYTHON_VER`). The JDK sets the JVM baseline and Maven 3.8.7's
+- **Toolchain pinned**: `openjdk-11-jdk=11.0.33+9-1ubuntu1~24.04.1` on amd64
+  (`11.0.33.1+1-1ubuntu1~24.04.1` on arm64 ports; each Dockerfile pins its own
+  arch's deb version), `maven=3.8.7-2`, `python3=3.12.3-0ubuntu2.1` (overridable
+  via `ARG JDK_VER` / `MAVEN_VER` / `PYTHON_VER`). The JDK sets the JVM baseline and Maven 3.8.7's
   super POM binds surefire 2.12.4, so an unpinned install would silently change
   what `verify` measures when the image is rebuilt elsewhere. The build asserts
   both versions (`java -version` / `mvn -v`) and fails fast on a mismatch — the
@@ -157,6 +158,24 @@ docker build -t ubuntu-openclaw-coding-java:24.04-x86_64 -f Dockerfile.x86 .
 docker build -t ubuntu-openclaw-coding-java:24.04-linuxarm64 -f Dockerfile .
 ```
 
+**openEuler (optional, ARM64 only):**
+
+The openEuler build uses `Dockerfile.openeuler` on an
+`openeuler-24.03-lts-sp3:latest` base, which is loaded from tar (not a
+pull-able registry):
+
+```bash
+# Step 0 — load the openEuler ARM64 base image
+wget https://repo.openeuler.org/openEuler-24.03-LTS-SP3/docker_img/aarch64/openEuler-docker.aarch64.tar.xz
+xz -d openEuler-docker.aarch64.tar.xz
+docker load -i openEuler-docker.aarch64.tar
+
+# Build (dnf + the gson clone go through the corp proxy)
+docker build -t openeuler-coding-java-bench:24.03-lts-sp3-linuxarm64 -f Dockerfile.openeuler \
+  --build-arg HTTP_PROXY=http://<proxy>:8080 \
+  --build-arg HTTPS_PROXY=http://<proxy>:8080 .
+```
+
 `apt` and the gson clone go through the corp proxy, so pass it explicitly:
 
 ```bash
@@ -181,6 +200,8 @@ docker build -t ubuntu-openclaw-coding-java:24.04-x86_64 -f Dockerfile.x86 \
 PROXY=http://<proxy>:8080 HARBOR_IP=X bash push_to_harbor.sh
 # For x86_64, set ARCH=x86 (default is arm)
 ARCH=x86 PROXY=http://<proxy>:8080 HARBOR_IP=X bash push_to_harbor.sh
+# For openEuler (ARM64 only), set OS=openeuler
+OS=openeuler PROXY=http://<proxy>:8080 HARBOR_IP=X bash push_to_harbor.sh
 
 # Build the E2B template (alias is free-form; no code registration needed)
 python3 ../../build_e2b.py --server-ip X --harbor-ip X \

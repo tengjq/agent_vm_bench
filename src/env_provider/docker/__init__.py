@@ -24,15 +24,17 @@ from __future__ import annotations
 
 import logging
 import shlex
+import subprocess
 import threading
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import replace
 
 from bench_core.config import KernelConfig
 from env_provider import (
     CommandResult,
     CreationMetrics,
     EnvironmentProvider,
+    ProviderConfigError,
     SandboxInstance,
     SandboxStatus,
 )
@@ -101,15 +103,27 @@ class DockerProvider(EnvironmentProvider):
             self._manager = SandboxManager(self._kernel_config, self._config, self._stop_event)
         return self._manager
 
+    def _require_manager(self) -> SandboxManager:
+        """Manager access that turns a bad pin config into a clean config error.
+
+        Manager construction validates the pin (format + host topology); every
+        entry point that drives creation must surface that as a typed error so
+        the CLI exits non-zero instead of silently doing nothing.
+        """
+        try:
+            return self.manager
+        except ValueError as exc:
+            raise ProviderConfigError(f"invalid docker pin config: {exc}") from None
+
     # ------------------------------------------------------------------ lifecycle
     def create_all(self, *, templates: dict[int, str | None] | None = None) -> Mapping[int, SandboxInstance]:
-        return self._translate(self.manager.create_all(templates=templates))
+        return self._translate(self._require_manager().create_all(templates=templates))
 
     def detect_existing(self) -> Mapping[int, SandboxInstance]:
-        return self._translate(self.manager.detect_existing())
+        return self._translate(self._require_manager().detect_existing())
 
     def check_alive(self, inst: SandboxInstance) -> bool:
-        state = self.manager.container_states.get(inst.index)
+        state = self._require_manager().container_states.get(inst.index)
         if state is None:
             return False
         return self.manager.check_alive(state)
@@ -125,7 +139,20 @@ class DockerProvider(EnvironmentProvider):
         # Delegate to the manager's list->attach->remove path, which skips the
         # readiness probe (a service-down container must not stall teardown on
         # the 300s port wait).
-        return self.manager.cleanup_existing()
+        try:
+            mgr = self.manager
+        except ValueError as exc:
+            # The pin config only shapes CREATION; teardown must still work so
+            # a YAML typo cannot trap leftover containers. Retry with the pin
+            # cleared -- removing containers does not need it.
+            logger.warning("[docker] ignoring invalid pin config for cleanup: %s", exc)
+            mgr = SandboxManager(
+                self._kernel_config,
+                replace(self._config, pin_cpus=None, pin_mems=None),
+                self._stop_event,
+            )
+            self._manager = mgr
+        return mgr.cleanup_existing()
 
     # ------------------------------------------------------------------ setup hooks
     def prepare_env(self) -> None:
@@ -140,7 +167,7 @@ class DockerProvider(EnvironmentProvider):
         the kernel does not call this yet. Implemented for contract compliance
         so the future migration is a wiring change, not an adapter change.
         """
-        state = self.manager.container_states.get(inst.index)
+        state = self._require_manager().container_states.get(inst.index)
         if state is None:
             return
         self.manager.clear_browser_cache(state)
@@ -156,15 +183,15 @@ class DockerProvider(EnvironmentProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> CommandResult:
-        state = self.manager.container_states.get(inst.index)
+        state = self._require_manager().container_states.get(inst.index)
         if state is None or state.docker_container is None:
             raise RuntimeError(f"No Docker handle for sandbox index {inst.index}")
         cmd = self._wrap_command(command, cwd=cwd, env=env)
         if timeout is None:
             return self._exec(state, cmd)
-        # docker's exec_run is a blocking call with no native timeout; run it in
-        # a worker thread and raise on timeout so the kernel's runners can
-        # classify the failure (they catch Exception and match "timed out").
+        # nsenter exec has a native subprocess timeout; the raised TimeoutError
+        # message lets the kernel's runners classify the failure (they catch
+        # Exception and match "timed out").
         return self._exec_with_timeout(state, cmd, timeout)
 
     # ------------------------------------------------------------------ translation
@@ -216,47 +243,72 @@ class DockerProvider(EnvironmentProvider):
         return full
 
     def _exec(self, state: ContainerState, command: str) -> CommandResult:
-        # demux=True splits stdout/stdr so the kernel's runners read the
-        # snapshot body from stdout and errors from stderr (docker's own runner
-        # uses combined output; the kernel expects them separated).
+        # nsenter bypass: directly enter the container's namespaces via
+        # ``nsenter``, avoiding the ~70ms per-call overhead of ``docker exec``
+        # (Docker SDK -> HTTP API -> daemon -> runc -> namespace entry).
+        # nsenter uses the kernel ``setns()`` syscall, adding <1ms.
         #
-        # The SDK shlex-splits a *string* command itself; it does NOT invoke a
-        # shell. The provider contract is a shell command line (runners rely on
-        # ``cd ... && ...``, heredocs, $(...)), so wrap it explicitly in
-        # ``/bin/sh -c`` -- without this, `cd` is looked up as a binary and the
-        # exec dies with "executable file not found".
-        result = state.docker_container.exec_run(["/bin/sh", "-c", command], user="root", demux=True)
-        output = result.output
-        if output is None:
-            stdout, stderr = "", ""
-        else:
-            stdout, stderr = output  # type: ignore[assignment]
+        # nsenter does NOT inherit the container's environment variables (set
+        # via Dockerfile ``ENV``), so read them from ``/proc/PID/environ`` and
+        # prepend as ``export`` statements. The provider contract is a shell
+        # command line (runners rely on ``cd ... && ...``, heredocs, $(...)),
+        # so wrap it in ``/bin/sh -c``.
+        container = state.docker_container
+        container.reload()
+        pid = container.attrs["State"]["Pid"]
+
+        # Read container env from /proc/PID/environ (NUL-separated KEY=VAL).
+        # This picks up Dockerfile ENV directives (e.g. PYTHONPATH) that
+        # docker exec would inject automatically but nsenter does not.
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw_env = f.read().decode("utf-8", errors="ignore")
+            env_vars = [line for line in raw_env.split("\x00") if line.strip()]
+            env_prefix = " ".join(f"export {line};" for line in env_vars)
+        except OSError:
+            env_prefix = ""
+
+        full_command = f"{env_prefix} {command}".strip()
+        proc = subprocess.run(
+            ["nsenter", "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", full_command],
+            capture_output=True,
+        )
         return CommandResult(
-            exit_code=result.exit_code,
-            stdout=_to_text(stdout),
-            stderr=_to_text(stderr),
+            exit_code=proc.returncode,
+            stdout=_to_text(proc.stdout),
+            stderr=_to_text(proc.stderr),
         )
 
     def _exec_with_timeout(self, state: ContainerState, command: str, timeout: int) -> CommandResult:
-        box: dict[str, Any] = {}
+        # nsenter version: use subprocess.run's native timeout (SIGKILL on
+        # timeout). The container-side process may keep running (nsenter
+        # cannot interrupt it), same as docker exec.
+        container = state.docker_container
+        container.reload()
+        pid = container.attrs["State"]["Pid"]
 
-        def _worker() -> None:
-            try:
-                box["result"] = self._exec(state, command)
-            except Exception as exc:  # noqa: BLE001 - surfaced to the caller below
-                box["error"] = exc
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw_env = f.read().decode("utf-8", errors="ignore")
+            env_vars = [line for line in raw_env.split("\x00") if line.strip()]
+            env_prefix = " ".join(f"export {line};" for line in env_vars)
+        except OSError:
+            env_prefix = ""
 
-        worker = threading.Thread(target=_worker, daemon=True)
-        worker.start()
-        worker.join(timeout)
-        if worker.is_alive():
-            # The container-side process may keep running (docker exec_run is
-            # not interruptible from the host); the benchmark's
-            # consecutive-failure handling marks such a sandbox offline anyway.
-            raise TimeoutError(f"docker exec timed out after {timeout}s: {command[:80]}")
-        if "error" in box:
-            raise box["error"]
-        return box["result"]
+        full_command = f"{env_prefix} {command}".strip()
+        try:
+            proc = subprocess.run(
+                ["nsenter", "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", full_command],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(f"nsenter exec timed out after {timeout}s: {command[:80]}") from None
+        return CommandResult(
+            exit_code=proc.returncode,
+            stdout=_to_text(proc.stdout),
+            stderr=_to_text(proc.stderr),
+        )
 
 
 def from_config(kernel_config: KernelConfig, config: Config, stop_event: threading.Event) -> DockerProvider:

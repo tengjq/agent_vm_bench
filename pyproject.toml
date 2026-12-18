@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-vm-bench"
-version = "0.7.3"
+version = "0.7.4"
 description = "Performance testing framework for virtualization scenarios"
 readme = "README.md"
 license = {text = "MIT"}
@@ -60,6 +60,9 @@ cubesandbox = ["cubesandbox>=0.7.0"]
 # SandboxState class attrs).
 sandboxsched = ["opensandbox==1.2.0"]
 
+# Docker provider SDK (docker-py). Imported under try/except, so the kernel runs
+# without it; install only when using --provider docker.
+docker = ["docker>=7.0.0"]
 # Kubernetes (AgentSandbox) provider SDK -- drives the kubernetes-sigs/
 # agent-sandbox Sandbox CRD (agents.x-k8s.io/v1beta1) + pod-exec streams. Same
 # try/except pattern as cubesandbox: install only when using

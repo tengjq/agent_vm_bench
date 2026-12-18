@@ -7,26 +7,34 @@ itself.
 """
 from __future__ import annotations
 
-import time
+import logging
+import subprocess
 from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
 from bench_core.config import KernelConfig
-from env_provider import CommandResult, SandboxInstance, SandboxStatus
+from env_provider import CommandResult, ProviderConfigError, SandboxInstance, SandboxStatus
 from env_provider.docker import DockerProvider
 from env_provider.docker.config import Config
 from env_provider.docker.schemas import ContainerState
 from env_provider.docker.schemas import ContainerStatus as DockerStatus
 
+# The adapter execs through ``nsenter`` on the container's host pid, so tests
+# assert on ``subprocess.run``. A pid that cannot exist keeps the
+# ``/proc/<pid>/environ`` read on its OSError fallback path, making the
+# expected command line deterministic.
+_FAKE_PID = "not-a-pid"
 
-class _ExecResult:
-    """Stand-in for docker SDK's ``ExecResult`` (exit_code + output tuple)."""
 
-    def __init__(self, exit_code: int = 0, output: tuple = (b"out", b"err")):
-        self.exit_code = exit_code
-        self.output = output
+def _nsenter_call(command: str, *, timeout: int | None = None) -> tuple[list[str], dict]:
+    """Expected ``subprocess.run`` args for a nsenter exec of ``command``."""
+    args = ["nsenter", "-t", _FAKE_PID, "-m", "-u", "-i", "-n", "-p", "/bin/sh", "-c", command]
+    kwargs: dict = {"capture_output": True}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    return args, kwargs
 
 
 def _make_state(
@@ -50,8 +58,10 @@ def _make_state(
     state.is_alive = is_alive
     state.browser_started = browser_started
 
+    # nsenter path: the adapter only needs the container's host pid, never an
+    # SDK exec handle.
     container = Mock()
-    container.exec_run = Mock(return_value=_ExecResult(0, (b"ok", b"")))
+    container.attrs = {"State": {"Pid": _FAKE_PID}}
     state.docker_container = container
     return state
 
@@ -178,6 +188,15 @@ class TestCreateAll:
 
         manager.create_all.assert_called_once_with(templates=None)
 
+    def test_create_all_raises_typed_config_error(self):
+        # A pin naming absent CPUs fails in the manager constructor (before any
+        # container exists). It must surface as a typed config error so the CLI
+        # exits non-zero -- an empty mapping would look like a successful run.
+        provider = DockerProvider(KernelConfig(), Config(pin_cpus="0-x"), Event())
+        with pytest.raises(ProviderConfigError, match="invalid docker pin config"):
+            provider.create_all()
+        assert provider._manager is None  # construction failed, still lazy
+
 
 class TestDetect:
     def test_detect_existing_delegates_to_manager(self):
@@ -198,35 +217,45 @@ class TestDetect:
 
 
 class TestExec:
-    def test_exec_translates_command_result(self):
+    def _patch_run(self, monkeypatch, *, stdout: bytes = b"ok", stderr: bytes = b"", returncode: int = 0) -> Mock:
+        completed = Mock(returncode=returncode, stdout=stdout, stderr=stderr)
+        run = Mock(return_value=completed)
+        monkeypatch.setattr("env_provider.docker.subprocess.run", run)
+        return run
+
+    def test_exec_translates_command_result(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        run = self._patch_run(monkeypatch, stdout=b"ok", stderr=b"")
 
         result = provider.exec(inst, "uname -a", timeout=10)
 
-        # timeout runs the worker; exec_run gets the command wrapped in a shell
-        # (docker-py shlex-splits strings, so `cd`/heredocs need `/bin/sh -c`).
-        state.docker_container.exec_run.assert_called_once_with(["/bin/sh", "-c", "uname -a"], user="root", demux=True)
+        # timeout path; nsenter still gets the command wrapped in a shell.
+        args, kwargs = _nsenter_call("uname -a", timeout=10)
+        run.assert_called_once_with(args, **kwargs)
         assert isinstance(result, CommandResult)
         assert result.exit_code == 0
         assert result.stdout == "ok"
         assert result.stderr == ""
 
-    def test_exec_without_timeout_calls_directly(self):
+    def test_exec_without_timeout_calls_directly(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        run = self._patch_run(monkeypatch)
 
         provider.exec(inst, "echo hi")
 
-        state.docker_container.exec_run.assert_called_once_with(["/bin/sh", "-c", "echo hi"], user="root", demux=True)
+        args, kwargs = _nsenter_call("echo hi")
+        run.assert_called_once_with(args, **kwargs)
+        assert "timeout" not in kwargs
 
-    def test_exec_demux_none_output_yields_empty_streams(self):
+    def test_exec_empty_output_yields_empty_streams(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
-        state.docker_container.exec_run = Mock(return_value=_ExecResult(0, None))
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        self._patch_run(monkeypatch, stdout=b"", stderr=b"")
 
         result = provider.exec(inst, "true")
 
@@ -234,11 +263,11 @@ class TestExec:
         assert result.stderr == ""
         assert result.exit_code == 0
 
-    def test_exec_decodes_bytes_output(self):
+    def test_exec_decodes_bytes_output(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
-        state.docker_container.exec_run = Mock(return_value=_ExecResult(0, (b"snapshot\n[bodies]", b"warn")))
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        self._patch_run(monkeypatch, stdout=b"snapshot\n[bodies]", stderr=b"warn")
 
         result = provider.exec(inst, "agent-browser snapshot -i")
 
@@ -263,52 +292,48 @@ class TestExec:
         with pytest.raises(RuntimeError, match="No Docker handle"):
             provider.exec(inst, "ls")
 
-    def test_exec_wraps_cwd(self):
+    def test_exec_wraps_cwd(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        run = self._patch_run(monkeypatch)
 
         provider.exec(inst, "ls", cwd="/work")
 
-        state.docker_container.exec_run.assert_called_once_with(
-            ["/bin/sh", "-c", "cd /work && ls"], user="root", demux=True
-        )
+        args, kwargs = _nsenter_call("cd /work && ls")
+        run.assert_called_once_with(args, **kwargs)
 
-    def test_exec_wraps_env(self):
+    def test_exec_wraps_env(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        run = self._patch_run(monkeypatch)
 
         provider.exec(inst, "agent-browser snapshot -i", env={"http_proxy": "none"})
 
-        state.docker_container.exec_run.assert_called_once_with(
-            ["/bin/sh", "-c", "http_proxy=none agent-browser snapshot -i"], user="root", demux=True
-        )
+        args, kwargs = _nsenter_call("http_proxy=none agent-browser snapshot -i")
+        run.assert_called_once_with(args, **kwargs)
 
-    def test_exec_wraps_cwd_and_env(self):
+    def test_exec_wraps_cwd_and_env(self, monkeypatch):
         state = _make_state(1, status=DockerStatus.PORT_READY)
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        run = self._patch_run(monkeypatch)
 
         provider.exec(inst, "ls", cwd="/work", env={"FOO": "bar baz"})
 
         # env applies to the command itself (not the cd); shlex quotes spaces.
-        state.docker_container.exec_run.assert_called_once_with(
-            ["/bin/sh", "-c", "cd /work && FOO='bar baz' ls"], user="root", demux=True
-        )
+        args, kwargs = _nsenter_call("cd /work && FOO='bar baz' ls")
+        run.assert_called_once_with(args, **kwargs)
 
-    def test_exec_timeout_raises_timeout_error(self):
-        # A blocking exec_run that outlasts the timeout -> TimeoutError, so the
-        # kernel's runners can classify the failure.
+    def test_exec_timeout_raises_timeout_error(self, monkeypatch):
+        # subprocess.run's native timeout -> TimeoutError, so the kernel's
+        # runners can classify the failure.
         state = _make_state(1, status=DockerStatus.PORT_READY)
-
-        def _block(*_args, **_kwargs):
-            time.sleep(0.2)
-            return _ExecResult(0, (b"late", b""))
-
-        state.docker_container.exec_run = Mock(side_effect=_block)
         provider, _ = _provider_with({1: state})
         inst = provider.create_all()[1]
+        run = Mock(side_effect=subprocess.TimeoutExpired("nsenter", 0.05))
+        monkeypatch.setattr("env_provider.docker.subprocess.run", run)
 
         with pytest.raises(TimeoutError, match="timed out"):
             provider.exec(inst, "sleep 5", timeout=0.05)
@@ -392,6 +417,46 @@ class TestLazyConstruction:
             mgr = provider.manager
         assert isinstance(mgr, SandboxManager)
         assert provider._manager is mgr  # cached
+
+
+class TestPinConfigUnderTeardown:
+    """A bad pin config must not trap teardown (or crash detect) with a traceback."""
+
+    @staticmethod
+    def _manager_cls(calls, *, found):
+        class _Mgr:
+            def __init__(self, kernel_config, config, stop_event):
+                # Mirror the real manager: construction validates the pin.
+                if config.pin_cpus:
+                    raise ValueError(f"docker pin_cpus {config.pin_cpus!r} is not valid on this host")
+                calls.append(config)
+
+            def cleanup_existing(self):
+                return found
+
+            def detect_existing(self):
+                return {}
+
+        return _Mgr
+
+    def test_cleanup_existing_retries_with_pin_cleared(self, monkeypatch, caplog):
+        calls = []
+        monkeypatch.setattr("env_provider.docker.SandboxManager", self._manager_cls(calls, found=2))
+        provider = DockerProvider(KernelConfig(), Config(pin_cpus="18-25", pin_mems="0"), Event())
+
+        with caplog.at_level(logging.WARNING):
+            assert provider.cleanup_existing() == 2
+
+        assert len(calls) == 1  # one retry, with the pin cleared
+        assert calls[0].pin_cpus is None and calls[0].pin_mems is None
+        assert any("ignoring invalid pin config for cleanup" in r.message for r in caplog.records)
+
+    def test_detect_existing_raises_typed_config_error(self, monkeypatch):
+        monkeypatch.setattr("env_provider.docker.SandboxManager", self._manager_cls([], found=0))
+        provider = DockerProvider(KernelConfig(), Config(pin_cpus="18-25"), Event())
+
+        with pytest.raises(ProviderConfigError, match="invalid docker pin config"):
+            provider.detect_existing()
 
 
 class TestBuildProvider:
