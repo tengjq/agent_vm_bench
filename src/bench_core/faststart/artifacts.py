@@ -260,7 +260,9 @@ def aggregate_trials(
             key = r.status.value
             errors[key] = errors.get(key, 0) + 1
     lifetimes = lifetimes if lifetimes is not None else []
-    measured_lifetimes = [entry for entry in lifetimes if entry.get("origin") != "warmup"]
+    measured_lifetimes = [
+        entry for entry in lifetimes if entry.get("origin") not in ("warmup", "warmup_source", "verify")
+    ]
     first = trials[0] if trials else None
     warmup_results = list(first.warmup_results) if first is not None else []
     warmup = {
@@ -348,6 +350,10 @@ def _sandbox_rows(results, lifetimes: list[dict]) -> list[dict]:
         origin = entry.get("origin")
         creating = created.get(sandbox_id) if origin in ("request", "warmup") else None
         wave = creating.wave if creating is not None else None
+        # Cold/warm is multi_image's wave semantics only: every other operation
+        # carries the OpRequest default wave=0 but has no waves at all.
+        wave_op = creating is not None and creating.operation == "multi_image"
+        cold_warm = ("cold" if wave == 0 else "warm") if wave_op and wave is not None and wave >= 0 else ""
         rows.append(
             {
                 "sandbox_id": sandbox_id,
@@ -356,7 +362,7 @@ def _sandbox_rows(results, lifetimes: list[dict]) -> list[dict]:
                 "image": creating.image if creating is not None else None,
                 "replica": creating.replica if creating is not None else None,
                 "wave": wave,
-                "cold_warm": ("cold" if wave == 0 else "warm") if wave is not None and wave >= 0 else "",
+                "cold_warm": cold_warm,
                 "created_at": entry.get("created_at"),
                 "killed_at": entry.get("killed_at"),
                 "alive_s": entry.get("alive_sec"),

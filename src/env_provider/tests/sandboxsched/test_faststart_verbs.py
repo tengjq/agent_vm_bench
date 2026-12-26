@@ -227,3 +227,24 @@ def test_create_failure_raises_runtime_error():
     provider._manager = _FailFake()
     with pytest.raises(RuntimeError, match="create_one\\(1\\) failed"):
         provider.create_one(1, probe_ready=False)
+
+
+def test_snapshot_without_id_fails_loudly():
+    import asyncio
+
+    provider = _provider()
+    state = _FakeState(1)
+
+    class _EmptyHandle:
+        async def create_snapshot(self):
+            return type("Info", (), {"id": None})()
+
+    state.sandbox_obj = _EmptyHandle()
+    provider._manager._states[1] = state
+
+    async def _await(coro):
+        return await coro
+
+    provider._manager.submit = lambda coro: asyncio.run(_await(coro))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="no snapshot id"):
+        provider.snapshot(type("I", (), {"index": 1})())

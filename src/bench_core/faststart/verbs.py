@@ -16,6 +16,7 @@ artifacts writer projects the ledger into ``sandbox-lifetimes.jsonl``.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime
@@ -86,6 +87,9 @@ class ProviderVerbs:
         self._origin: dict[str, str] = {}
         self._lifetime_index: dict[str, dict] = {}
         self.sandbox_lifetimes: list[dict] = []
+        # Worker threads (dispose/verify) and the driver's teardown can touch
+        # the ledger concurrently after a deadline hit.
+        self._ledger_lock = threading.Lock()
 
     # ------------------------------------------------------------------ ledger
     def record_created(self, inst: SandboxInstance | None, origin: str) -> None:
@@ -93,49 +97,57 @@ class ProviderVerbs:
         sandbox_id = str(getattr(inst, "id", "") or "") if inst is not None else ""
         if not sandbox_id:
             return
-        self._created_perf[sandbox_id] = time.perf_counter()
-        self._created_wall[sandbox_id] = _now_iso()
-        self._origin[sandbox_id] = origin
+        with self._ledger_lock:
+            self._created_perf[sandbox_id] = time.perf_counter()
+            self._created_wall[sandbox_id] = _now_iso()
+            self._origin[sandbox_id] = origin
 
     def _record_killed(self, sandbox_id: str, kill_status: str) -> None:
         if not sandbox_id:
             return
-        # One row per sandbox id. A failed kill keeps the creation stamps, so a
-        # teardown retry recomputes alive_sec from the ORIGINAL creation and
-        # updates this same record instead of appending a duplicate row.
-        created_perf = self._created_perf.get(sandbox_id)
-        created_wall = self._created_wall.get(sandbox_id)
-        origin = self._origin.get(sandbox_id, "unknown")
-        alive_sec = None if created_perf is None else time.perf_counter() - created_perf
-        entry = self._lifetime_index.get(sandbox_id)
-        if entry is None:
-            entry = {
-                "sandbox_id": sandbox_id,
-                "operation": self.operation,
-                "run_id": self.run_id,
-                "trial_id": self.trial_id,
-                "origin": origin,
-                "created_at": created_wall,
-            }
-            self._lifetime_index[sandbox_id] = entry
-            self.sandbox_lifetimes.append(entry)
-        entry.update(
-            {
-                "origin": origin,
-                "created_at": entry.get("created_at") or created_wall,
-                "killed_at": _now_iso(),
-                "alive_sec": None if alive_sec is None else round(alive_sec, 6),
-                "kill_status": kill_status,
-            }
-        )
-        if kill_status == "ok":
-            self._created_perf.pop(sandbox_id, None)
-            self._created_wall.pop(sandbox_id, None)
-            self._origin.pop(sandbox_id, None)
+        with self._ledger_lock:
+            # One row per sandbox id. A failed kill keeps the creation stamps,
+            # so a teardown retry recomputes alive_sec from the ORIGINAL
+            # creation and updates this same record instead of appending a
+            # duplicate row. A row already closed ok is final: a late worker
+            # racing teardown must neither downgrade it nor wipe alive_sec.
+            existing = self._lifetime_index.get(sandbox_id)
+            if existing is not None and existing.get("kill_status") == "ok":
+                return
+            created_perf = self._created_perf.get(sandbox_id)
+            created_wall = self._created_wall.get(sandbox_id)
+            origin = self._origin.get(sandbox_id, "unknown")
+            alive_sec = None if created_perf is None else time.perf_counter() - created_perf
+            entry = existing
+            if entry is None:
+                entry = {
+                    "sandbox_id": sandbox_id,
+                    "operation": self.operation,
+                    "run_id": self.run_id,
+                    "trial_id": self.trial_id,
+                    "origin": origin,
+                    "created_at": created_wall,
+                }
+                self._lifetime_index[sandbox_id] = entry
+                self.sandbox_lifetimes.append(entry)
+            entry.update(
+                {
+                    "origin": origin,
+                    "created_at": entry.get("created_at") or created_wall,
+                    "killed_at": _now_iso(),
+                    "alive_sec": None if alive_sec is None else round(alive_sec, 6),
+                    "kill_status": kill_status,
+                }
+            )
+            if kill_status == "ok":
+                self._created_perf.pop(sandbox_id, None)
+                self._created_wall.pop(sandbox_id, None)
+                self._origin.pop(sandbox_id, None)
 
     def lifetimes(self) -> list[dict]:
         """Closed lifetime records; open (never-killed) sandboxes are appended by the caller."""
-        return list(self.sandbox_lifetimes)
+        with self._ledger_lock:
+            return list(self.sandbox_lifetimes)
 
     def flush_open_lifetimes(self, kill_status: str = "open") -> None:
         """Record sandboxes still open after teardown.
@@ -147,23 +159,30 @@ class ProviderVerbs:
         accounted for, and a record already written for the same id is updated
         in place instead of duplicated.
         """
-        for sandbox_id in list(self._created_perf):
-            entry = self._lifetime_index.get(sandbox_id)
-            if entry is None:
-                entry = {
-                    "sandbox_id": sandbox_id,
-                    "operation": self.operation,
-                    "run_id": self.run_id,
-                    "trial_id": self.trial_id,
-                    "origin": self._origin.get(sandbox_id, "unknown"),
-                    "created_at": self._created_wall.get(sandbox_id),
-                }
-                self._lifetime_index[sandbox_id] = entry
-                self.sandbox_lifetimes.append(entry)
-            entry.update({"killed_at": None, "alive_sec": None, "kill_status": kill_status})
-            self._created_perf.pop(sandbox_id, None)
-            self._created_wall.pop(sandbox_id, None)
-            self._origin.pop(sandbox_id, None)
+        with self._ledger_lock:
+            for sandbox_id in list(self._created_perf):
+                entry = self._lifetime_index.get(sandbox_id)
+                if entry is not None and entry.get("kill_status") == "error":
+                    # A failed kill is not "never attempted": keep the error row.
+                    self._created_perf.pop(sandbox_id, None)
+                    self._created_wall.pop(sandbox_id, None)
+                    self._origin.pop(sandbox_id, None)
+                    continue
+                if entry is None:
+                    entry = {
+                        "sandbox_id": sandbox_id,
+                        "operation": self.operation,
+                        "run_id": self.run_id,
+                        "trial_id": self.trial_id,
+                        "origin": self._origin.get(sandbox_id, "unknown"),
+                        "created_at": self._created_wall.get(sandbox_id),
+                    }
+                    self._lifetime_index[sandbox_id] = entry
+                    self.sandbox_lifetimes.append(entry)
+                entry.update({"killed_at": None, "alive_sec": None, "kill_status": kill_status})
+                self._created_perf.pop(sandbox_id, None)
+                self._created_wall.pop(sandbox_id, None)
+                self._origin.pop(sandbox_id, None)
 
     # ------------------------------------------------------------------ probe
     def _probe(self, inst: SandboxInstance, t0: float) -> tuple[float | None, int, float]:
@@ -328,6 +347,11 @@ class ProviderVerbs:
     def kill(self, inst: SandboxInstance) -> None:
         """Kill a sandbox and close its lifetime record; errors propagate (teardown owns retries)."""
         sandbox_id = str(getattr(inst, "id", "") or "")
+        if sandbox_id:
+            with self._ledger_lock:
+                existing = self._lifetime_index.get(sandbox_id)
+                if existing is not None and existing.get("kill_status") == "ok":
+                    return
         kill_status = "ok"
         try:
             self.provider.kill_one(inst)

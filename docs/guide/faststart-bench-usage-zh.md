@@ -413,7 +413,7 @@ cubesandbox:
 
 ## 8. 隔离与正确性校验
 
-- **隔离**：`auto` 时 fake/docker 在进程内跑；其余后端**每个 trial 一个子进程**（`--run-trial`），父进程按 terminate→grace→kill 监管，卡死的子进程由父进程按标签回收，不污染下一个 trial。
+- **隔离**：`auto` 时只有 fake 在进程内跑；所有真实后端（含 docker）**每个 trial 一个子进程**（`--run-trial`），父进程按 terminate→grace→kill 监管，卡死的 provider 调用不会拖过 trial 截止时间，父进程按标签回收。非 fake 后端显式设置 `isolation: inprocess` 都会被拒绝。
 - **校验（默认关）**：`verify: sample` 抽查 N 条、`all` 全查。prepare 阶段往源沙箱写 marker 文件，校验时在产物沙箱里 `cat` 回读——"恢复"却不带文件系统状态的后端会挂校验，这正是目的。`strict: true` 时校验失败判 trial 无效。校验是额外负载：开 verify 的 run 与 verify: none 的 run **不可对比**（summary 里记录了 mode）。
 
 ## 9. 已知限制

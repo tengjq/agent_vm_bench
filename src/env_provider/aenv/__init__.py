@@ -450,7 +450,10 @@ class AenvProvider(E2BProvider):
         if state is None or state.sandbox_obj is None:
             raise RuntimeError(f"No AENV handle for sandbox index {inst.index}")
         info = state.sandbox_obj.create_snapshot()
-        return str(getattr(info, "snapshot_id", getattr(info, "id", "")) or "")
+        snapshot_ref = str(getattr(info, "snapshot_id", None) or getattr(info, "id", None) or "")
+        if not snapshot_ref:
+            raise RuntimeError(f"snapshot({inst.index}) returned no snapshot id")
+        return snapshot_ref
 
     def create_from_snapshot(
         self,
@@ -479,26 +482,21 @@ class AenvProvider(E2BProvider):
         mgr = self.manager
         state = mgr._new_state(index)
         mgr._states[index] = state
-        t0 = time.time()
-        try:
-            sbx = Sandbox.create(
-                resolved,
-                metadata=metadata,
-            )
-            state.sandbox_obj = sbx
-            state.creation_metrics.create_ready_time = time.time()
-            state.creation_metrics.create_elapsed = time.time() - t0
-            state.creation_metrics.status = BackendSandboxStatus.CREATED
-        except Exception as e:
+        # Route through the manager's create path so the restore gets the
+        # configured create_timeout, NUMA envs and the same status mapping as
+        # create_one (a bare Sandbox.create would fall back to the server TTL).
+        result = mgr._create_single(state, metadata=metadata, template=resolved)
+        if not result["success"]:
             state.creation_metrics.status = BackendSandboxStatus.FAILED
-            state.creation_metrics.error_msg = str(e)[:200]
+            state.creation_metrics.error_msg = result["error"]
             state.is_alive = False
-            raise RuntimeError(f"create_from_snapshot({index}) failed: {e}") from None
-
+            raise RuntimeError(f"create_from_snapshot({index}) failed: {result['error']}")
         mgr._slot_templates[index] = resolved
         if probe_ready:
-            ready = mgr._ready_checker().check(sbx, self._kernel_config.workflow_type, f"Restore{index}")
-            mgr._apply_ready(state, ready, create_elapsed=state.creation_metrics.create_elapsed)
+            ready = mgr._ready_checker().check(
+                mgr._handle_of(state), self._kernel_config.workflow_type, f"Restore{index}"
+            )
+            mgr._apply_ready(state, ready, create_elapsed=result["create_elapsed"])
         return self._to_instance(state)
 
     def delete_snapshot(self, snapshot_ref: str) -> None:

@@ -8,10 +8,17 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+# Registers workflow_type="faststart" in the kernel registry so providers built
+# here (not only through cli.py) pass BaseSandboxManager's workflow gate.
+import bench_core.faststart.workflow  # noqa: F401
 from bench_core.faststart.model import OPERATIONS, Trial
 from env_provider import ScopedCleanupCapable
 
 logger = logging.getLogger(__name__)
+
+
+class ProviderUnavailableError(ValueError):
+    """The requested provider is unknown or not shipped in this tree."""
 
 
 def _provider_class(name: str):
@@ -19,6 +26,13 @@ def _provider_class(name: str):
 
     import importlib
 
+    if name not in _PROVIDERS:
+        if name == "aenv-go":
+            raise ProviderUnavailableError(
+                "provider 'aenv-go' is only available on the gitcode mainline; "
+                "this tree ships: " + ", ".join(sorted(_PROVIDERS))
+            )
+        raise ProviderUnavailableError(f"unknown provider {name!r}; available: {', '.join(sorted(_PROVIDERS))}")
     module_path, class_name = _PROVIDERS[name]
     return getattr(importlib.import_module(module_path), class_name)
 
@@ -27,7 +41,10 @@ def _build_provider(name: str, suite):
     """Construct the provider exactly the way the bench kernel does (one config shape)."""
     import yaml
 
-    from bench_core.bench import build_provider
+    from bench_core.bench import _PROVIDERS, build_provider
+
+    if name not in _PROVIDERS:
+        _provider_class(name)  # raises the clear unavailable-provider error
     from bench_core.config import KernelConfig
 
     cfg = KernelConfig(total_count=1, workflow_type="faststart")
@@ -49,7 +66,10 @@ def _build_provider(name: str, suite):
     # self-contained form the shipped suites use); inline wins over base.
     from bench_core.bench import _PROVIDERS
 
-    raw.update({key: value for key, value in suite.raw.items() if key in _PROVIDERS})
+    # Provider blocks may be keyed by roster name (aenv-go) or YAML-safe
+    # identifier (aenv_go); forward both forms.
+    provider_blocks = set(_PROVIDERS) | {key.replace("-", "_") for key in _PROVIDERS}
+    raw.update({key: value for key, value in suite.raw.items() if key in provider_blocks})
     provider = build_provider(name, cfg, raw)
     # The bench kernel calls prepare_env() before any provider use (it exports
     # the E2B_*/OPEN_SANDBOX_* credentials and validates the backend config) --

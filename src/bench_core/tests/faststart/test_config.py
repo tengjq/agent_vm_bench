@@ -165,10 +165,13 @@ operations:
 
 def test_auto_isolation_resolution():
     assert resolve_isolation("fake", "auto") is Isolation.INPROCESS
-    assert resolve_isolation("docker", "auto") is Isolation.INPROCESS
+    assert resolve_isolation("fake", "inprocess") is Isolation.INPROCESS
+    assert resolve_isolation("docker", "auto") is Isolation.PROCESS
     assert resolve_isolation("aenv", "auto") is Isolation.PROCESS
     assert resolve_isolation("sandboxsched", "process") is Isolation.PROCESS
-    assert resolve_isolation("aenv", "inprocess") is Isolation.INPROCESS
+    for provider in ("docker", "aenv", "e2b", "sandboxsched"):
+        with pytest.raises(ValueError, match="process isolation"):
+            resolve_isolation(provider, "inprocess")
 
 
 def test_workload_for_reads_its_own_body(tmp_path):
@@ -240,7 +243,7 @@ def test_multi_image_only_suite_needs_no_template(tmp_path):
     path.write_text(
         f"""
 provider: docker
-isolation: inprocess
+isolation: auto
 operations:
   multi_image:
     - image_list_file: {images}
@@ -349,3 +352,62 @@ def test_templates_axis_needs_no_provider_block_template(tmp_path):
     validate_suite(suite)
     plan = expand_plan(suite)
     assert [(t.template, t.template_index) for t in plan] == [("t1", 0)]
+
+
+@pytest.mark.parametrize(
+    ("readiness_yaml", "match"),
+    [
+        ("readiness: {interval_start_ms: 0}\n", "interval_start_ms"),
+        ("readiness: {backoff: 1.0}\n", "backoff"),
+        ("readiness: {backoff: 0}\n", "backoff"),
+        ("readiness: {interval_start_ms: 200, interval_max_ms: 100}\n", "interval_max_ms"),
+        ("readiness: {interval_start_ms: null}\n", "must be a number"),
+        ("readiness: {backoff: fast}\n", "must be a number"),
+        ("readiness: {timeout_sec: .inf}\n", "must be finite"),
+    ],
+)
+def test_invalid_readiness_fails_fast(tmp_path, readiness_yaml, match):
+    """Zero interval / non-growing backoff would busy-loop or sleep forever;
+    invalid bounds must fail at load time, not inside the probe loop."""
+    path = tmp_path / "suite.yaml"
+    path.write_text(
+        "provider: fake\nfake: {template: t1}\n"
+        + readiness_yaml
+        + "operations:\n  create: {concurrency: [1], requests: [1]}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=match):
+        load_suite(path)
+
+
+def test_disabled_readiness_skips_bounds_validation(tmp_path):
+    """A disabled readiness block is inert: placeholder zeros must not fail load."""
+    path = tmp_path / "suite.yaml"
+    path.write_text(
+        "provider: fake\nfake: {template: t1}\n"
+        "readiness: {enabled: false, interval_start_ms: 0, backoff: 0, interval_max_ms: 0}\n"
+        "operations:\n  create: {concurrency: [1], requests: [1]}\n",
+        encoding="utf-8",
+    )
+    suite = load_suite(path)
+    assert suite.readiness.enabled is False
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ("pause: {concurrency: [4, 2], requests: [3]}", "requests exceed slots"),
+        ("create: {concurrency: [2]}", "requests is required"),
+        ("snapshot: {concurrency: [1], slots: 0}", "slots must be >= 1"),
+        ("create: {concurrency: [1], requests: [0]}", "requests must be >= 1"),
+        ("snapshot: {concurrency: [1], iterations: 0}", "iterations must be >= 1"),
+    ],
+)
+def test_invalid_operation_bodies_fail_fast(tmp_path, body, match):
+    path = tmp_path / "suite.yaml"
+    path.write_text(
+        "provider: fake\nfake: {template: t1}\noperations:\n  " + body + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=match):
+        validate_suite(load_suite(path))

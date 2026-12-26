@@ -336,7 +336,7 @@ The driver runs the provider's `prepare_env()` before any SDK call (same as `ben
 
 ## 8. Isolation and verification
 
-- **Isolation**: under `auto`, fake/docker run in-process; every other backend runs **one trial per subprocess** (`--run-trial`), supervised by the parent with terminate→grace→kill — a hung child cannot poison the next trial, and the parent reaps by tags.
+- **Isolation**: under `auto`, only fake runs in-process; every real backend (including docker) runs **one trial per subprocess** (`--run-trial`), supervised by the parent with terminate→grace→kill — a hung provider call cannot block past the trial deadline, and the parent reaps by tags. Explicit `isolation: inprocess` is rejected for every non-fake provider.
 - **Verification (opt-in)**: `verify: sample` checks N results, `all` checks every result. Prepare writes a marker file into the source sandbox; the check `cat`s it back inside the produced sandbox — a backend that "restores" without carrying filesystem state fails the check, which is the point. `strict: true` invalidates the trial on a failed check. Verification is extra load: verify-on runs are **never comparable** to verify-none runs (the mode is recorded in every summary).
 
 ## 9. Known limitations

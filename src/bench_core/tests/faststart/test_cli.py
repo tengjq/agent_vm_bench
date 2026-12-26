@@ -4,6 +4,8 @@ from __future__ import annotations
 import csv
 import json
 
+import pytest
+
 from bench_core.faststart.cli import build_arg_parser, main
 
 
@@ -281,8 +283,6 @@ def test_boot_spec_derives_from_provider_block(tmp_path, monkeypatch):
 
 def test_profiles_section_is_rejected(tmp_path):
     """A leftover profiles section fails fast with a pointer to the new shape."""
-    import pytest
-
     from bench_core.faststart.config import load_suite
 
     suite_yaml = tmp_path / "suite.yaml"
@@ -357,8 +357,6 @@ def test_cooldown_between_trials(tmp_path, monkeypatch):
 
 
 def test_cooldown_sec_must_be_non_negative(tmp_path):
-    import pytest
-
     from bench_core.faststart.config import load_suite, validate_suite
 
     suite_yaml = tmp_path / "suite.yaml"
@@ -427,8 +425,6 @@ def test_bench_cli_imports_first_without_a_cycle():
     import subprocess
     import sys
 
-    import pytest
-
     pytest.importorskip("bench_core.bench_cli")
     proc = subprocess.run(
         [sys.executable, "-c", "import bench_core.bench_cli"],
@@ -436,5 +432,102 @@ def test_bench_cli_imports_first_without_a_cycle():
         text=True,
         timeout=60,
         env=dict(os.environ),
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_unknown_provider_fails_with_clear_preflight_error(tmp_path, caplog):
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(
+        "provider: fake\n" "fake: {template: t1}\n" "operations:\n  create: {concurrency: [1], requests: [1]}\n",
+        encoding="utf-8",
+    )
+    # No block for the unknown provider: validation must run before _boot_spec
+    # so the message is the provider error, not a "no template" ValueError.
+    rc = main(["--suite", str(suite), "--provider", "nope", "--dry-run", "--output-root", str(tmp_path / "out")])
+    assert rc == 2
+    assert "unknown provider" in caplog.text
+
+
+def test_aenv_go_unavailable_has_clear_error(tmp_path, caplog):
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(
+        "provider: fake\n" "fake: {template: t1}\n" "operations:\n  create: {concurrency: [1], requests: [1]}\n",
+        encoding="utf-8",
+    )
+    # --provider aenv-go on a suite with no aenv block: the unavailable-provider
+    # error must win over _boot_spec's "no template" ValueError.
+    rc = main(["--suite", str(suite), "--provider", "aenv-go", "--dry-run", "--output-root", str(tmp_path / "out")])
+    assert rc == 2
+    assert "gitcode mainline" in caplog.text
+
+
+def test_child_timeout_budget_covers_warmup_and_teardown(tmp_path):
+    from bench_core.faststart.config import expand_plan, load_suite
+    from bench_core.faststart.runner import _child_timeout_sec
+
+    path = tmp_path / "suite.yaml"
+    path.write_text(
+        "provider: fake\nfake: {template: t1}\n"
+        "timeouts: {request_sec: 5, trial_sec: 100, teardown_sec: 10, child_startup_sec: 7}\n"
+        "warmup: {enabled: true, requests: 2, concurrency: 1}\n"
+        "operations:\n  pause: {concurrency: [1], requests: [2], hold_sec: 3}\n",
+        encoding="utf-8",
+    )
+    suite = load_suite(path)
+    trial = expand_plan(suite)[0]
+    budget = _child_timeout_sec(suite, trial)
+    # Two windows (warm-up + measured), two teardowns (+ cleanup), hold, startup.
+    assert budget >= 2 * 100 + 2 * 2 * 10 + 3 + 7
+
+
+def test_cli_rejects_non_fake_inprocess_isolation(tmp_path, caplog):
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(
+        "provider: aenv\naenv: {template: t1}\n" "operations:\n  create: {concurrency: [1], requests: [1]}\n",
+        encoding="utf-8",
+    )
+    rc = main(
+        [
+            "--suite",
+            str(suite),
+            "--provider",
+            "aenv",
+            "--isolation",
+            "inprocess",
+            "--dry-run",
+            "--output-root",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 2
+    assert "process isolation" in caplog.text
+
+
+def test_max_live_ignores_skipped_unsupported_operations(tmp_path):
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(
+        "provider: e2b\ne2b: {template: t1}\nmax_live: 2\n"
+        "operations:\n"
+        "  create: {concurrency: [1], requests: [1]}\n"
+        "  rollback: {concurrency: [5], requests: [5], slots: 5}\n",
+        encoding="utf-8",
+    )
+    rc = main(["--suite", str(suite), "--provider", "e2b", "--dry-run", "--output-root", str(tmp_path / "out")])
+    assert rc == 0
+
+
+def test_preflight_import_registers_faststart_workflow():
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import bench_core.faststart.preflight;"
+        "from bench_core.workflow_registry import WORKFLOW_REGISTRY;"
+        "assert 'faststart' in WORKFLOW_REGISTRY"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=dict(os.environ)
     )
     assert proc.returncode == 0, proc.stderr

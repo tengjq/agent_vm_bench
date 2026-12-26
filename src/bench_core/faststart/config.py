@@ -15,6 +15,7 @@ image list. There is no profiles section.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -101,13 +102,40 @@ def _one_or_list(value) -> list:
     return list(value) if isinstance(value, list | tuple) else [value]
 
 
+def _readiness_number(raw: dict, key: str, default: float, label: str) -> float:
+    value = raw.get(key, default)
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{label} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
+
+
 def _readiness(raw: dict) -> Readiness:
+    if not isinstance(raw, dict):
+        raise ValueError(f"readiness must be a mapping, got {type(raw).__name__}")
+    enabled = bool(raw.get("enabled", True))
+    start = _readiness_number(raw, "interval_start_ms", 50, "readiness.interval_start_ms") / 1000.0
+    backoff = _readiness_number(raw, "backoff", 1.5, "readiness.backoff")
+    maximum = _readiness_number(raw, "interval_max_ms", 1000, "readiness.interval_max_ms") / 1000.0
+    timeout_sec = _readiness_number(raw, "timeout_sec", 300, "readiness.timeout_sec")
+    if enabled:
+        if start <= 0:
+            raise ValueError("readiness.interval_start_ms must be > 0")
+        if backoff <= 1:
+            raise ValueError("readiness.backoff must be > 1")
+        if maximum < start:
+            raise ValueError("readiness.interval_max_ms must be >= readiness.interval_start_ms")
     return Readiness(
-        enabled=bool(raw.get("enabled", True)),
-        interval_start_sec=raw.get("interval_start_ms", 50) / 1000.0,
-        backoff=float(raw.get("backoff", 1.5)),
-        interval_max_sec=raw.get("interval_max_ms", 1000) / 1000.0,
-        timeout_sec=float(raw.get("timeout_sec", 300)),
+        enabled=enabled,
+        interval_start_sec=start,
+        backoff=backoff,
+        interval_max_sec=maximum,
+        timeout_sec=timeout_sec,
         probe_command=raw.get("probe_command", "true"),
     )
 
@@ -319,18 +347,34 @@ def _validate_body(name: str, op: Op, body: dict, suite: SuiteConfig) -> None:
         # A negative dwell would raise from time.sleep deep inside the executor.
         raise ValueError(f"{name}: hold_sec must be >= 0")
 
-    if op.source.value == "none" and body.get("slots"):
-        raise ValueError(f"{name}: slots must be 0 for source-less operations")
+    if op.source.value == "none":
+        if body.get("slots") not in (None, 0):
+            raise ValueError(f"{name}: slots must be 0 for source-less operations")
+    elif body.get("slots") is not None and int(body["slots"]) < 1:
+        raise ValueError(f"{name}: slots must be >= 1")
+
+    iterations_raw = body.get("iterations")
+    if iterations_raw is not None and int(iterations_raw) < 1:
+        raise ValueError(f"{name}: iterations must be >= 1")
+
+    reqs_raw = body.get("requests")
+    if reqs_raw is not None:
+        req_values = [int(r) for r in _one_or_list(reqs_raw)]
+        if any(r < 1 for r in req_values):
+            raise ValueError(f"{name}: requests must be >= 1")
+    if op.source.value == "none" and name != "multi_image" and reqs_raw is None:
+        raise ValueError(f"{name}: requests is required for source-less operations")
 
     if name in ("pause", "resume"):
         iterations = body.get("iterations")
         if iterations is not None and int(iterations) != 1:
             raise ValueError(f"{name}: a source is consumed by one call, iterations must be 1")
-        slots = int(body.get("slots", concs[0]))
+        # expand_plan defaults slots to each trial's concurrency, so validate
+        # against the SMALLEST concurrency in the sweep.
+        slots = int(body.get("slots", min(concs)))
         if slots < 1:
             raise ValueError(f"{name}: slots must be >= 1")
-        requests = body.get("requests")
-        if requests is not None and max(int(r) for r in _one_or_list(requests)) > slots:
+        if reqs_raw is not None and max(int(r) for r in _one_or_list(reqs_raw)) > slots:
             raise ValueError(f"{name}: requests exceed slots (a paused/resumed source serves one call)")
 
     if name == "multi_image":
@@ -491,12 +535,23 @@ def expand_plan(
 
 
 def resolve_isolation(provider: str, setting: str) -> Isolation:
-    """``auto`` runs fake/docker in-process (trusted local backends) and everything else in a subprocess."""
+    """``auto`` runs only fake in-process; every real backend runs each trial in a subprocess.
+
+    A provider call blocked in the trial process cannot be cancelled by a
+    thread timeout, so the subprocess is the kill boundary (the parent kills
+    it at ``trial_sec`` + startup). Every non-fake provider -- docker included
+    -- therefore requires process isolation; explicit ``inprocess`` is rejected.
+    """
     if setting == "process":
         return Isolation.PROCESS
     if setting == "inprocess":
+        if provider != "fake":
+            raise ValueError(
+                f"{provider} requires process isolation (isolation: process or auto): "
+                "an in-process hung provider call cannot be killed at the trial deadline"
+            )
         return Isolation.INPROCESS
-    return Isolation.INPROCESS if provider in ("fake", "docker") else Isolation.PROCESS
+    return Isolation.INPROCESS if provider == "fake" else Isolation.PROCESS
 
 
 def workload_for(suite: SuiteConfig, trial: Trial) -> Workload:

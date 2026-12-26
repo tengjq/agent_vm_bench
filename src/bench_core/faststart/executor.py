@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 
@@ -36,7 +36,7 @@ from bench_core.faststart.model import (
     Warmup,
     Workload,
 )
-from bench_core.faststart.verbs import ProviderVerbs
+from bench_core.faststart.verbs import ProviderVerbs, _ensure_real
 from env_provider import CreateProfile
 
 logger = logging.getLogger(__name__)
@@ -44,24 +44,29 @@ logger = logging.getLogger(__name__)
 # Warm-up calls use indices far above every measured/prepare index. Providers
 # key state (and docker names containers) by index; a dedicated range means a
 # warm-up product that lingers for a moment can never overwrite a measured
-# sandbox's entry or container name.
+# sandbox's entry or container name. Verification copies get their own range
+# so they cannot collide with warm-up sources/products either.
 _WARMUP_INDEX_BASE = 1_000_000
+_VERIFY_INDEX_BASE = 2_000_000
 
 # Marker file used by the opt-in verification checks (written during prepare,
 # checked inside the produced sandbox). A provider that "restores" without
 # carrying the filesystem state fails the check -- that is the point.
 MARKER_PATH = "/tmp/faststart-marker"
+# Explicit bound for marker execs: a hung backend exec must not pin the trial
+# past its deadline (the readiness probe already bounds each exec likewise).
+MARKER_EXEC_TIMEOUT_SEC = 30
 
 
 # --------------------------------------------------------------------- markers
-def write_marker(verbs: ProviderVerbs, inst, token: str) -> None:
-    result = verbs.provider.exec(inst, f"sh -c 'printf {token} > {MARKER_PATH}'")
+def write_marker(verbs: ProviderVerbs, inst, token: str, *, timeout: float = MARKER_EXEC_TIMEOUT_SEC) -> None:
+    result = verbs.provider.exec(inst, f"sh -c 'printf {token} > {MARKER_PATH}'", timeout=max(1, int(timeout)))
     if result.exit_code != 0:
         raise RuntimeError(f"marker write failed on {getattr(inst, 'id', '?')}: exit {result.exit_code}")
 
 
-def check_marker(verbs: ProviderVerbs, inst, token: str) -> bool:
-    result = verbs.provider.exec(inst, f"cat {MARKER_PATH}")
+def check_marker(verbs: ProviderVerbs, inst, token: str, *, timeout: float = MARKER_EXEC_TIMEOUT_SEC) -> bool:
+    result = verbs.provider.exec(inst, f"cat {MARKER_PATH}", timeout=max(1, int(timeout)))
     return result.exit_code == 0 and result.stdout.strip() == token
 
 
@@ -102,6 +107,10 @@ class SourcePool:
         # forking state"). Requests > slots map several calls onto one source,
         # so the driver queues them per source instead of racing.
         self._slot_locks = [threading.Lock() for _ in range(self.slots)]
+        # Targets/checkpoints are mutated from pump workers and read by the
+        # driver's teardown, possibly concurrently after a deadline hit.
+        self._lock = threading.Lock()
+        self._closed = False
 
     def source(self, slot: int) -> SourceSlot:
         return self.sources[slot]
@@ -111,56 +120,110 @@ class SourcePool:
         lock = self._slot_locks[slot] if 0 <= slot < len(self._slot_locks) else None
         return lock if lock is not None else nullcontext()
 
-    def add_target(self, target) -> None:
-        self.targets.append(target)
+    def add_target(self, target) -> bool:
+        """Register a target for teardown; False once teardown has finished (caller reaps it)."""
+        with self._lock:
+            if self._closed:
+                return False
+            self.targets.append(target)
+            return True
 
-    def add_checkpoint(self, ref: str) -> None:
-        self.checkpoints.append(ref)
+    def remove_target(self, target) -> None:
+        with self._lock:
+            try:
+                self.targets.remove(target)
+            except ValueError:
+                pass
+
+    def add_checkpoint(self, ref: str) -> bool:
+        """Register a checkpoint for teardown; False once teardown has finished."""
+        with self._lock:
+            if self._closed:
+                return False
+            self.checkpoints.append(ref)
+            return True
 
     def mark_consumed(self, slot: int) -> None:
         if 0 <= slot < len(self.sources):
             self.sources[slot].consumed = True
 
-    def teardown(self, verbs: ProviderVerbs, *, timeout_sec: float = 300, concurrency: int = 32) -> list[str]:
-        """Reap all tracked resources; returns error strings (never raises)."""
-        errors: list[str] = []
-
+    def _kill_targets(
+        self,
+        verbs: ProviderVerbs,
+        targets: list,
+        deadline: float,
+        timeout_sec: float,
+        concurrency: int,
+        errors: list[str],
+    ) -> None:
         def _kill(target) -> None:
             try:
                 verbs.kill(target)
             except Exception as exc:  # noqa: BLE001 -- teardown is best-effort
                 errors.append(f"kill {getattr(target, 'id', target)}: {exc}")
 
-        if self.targets:
-            pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
-            futures = [pool.submit(_kill, target) for target in self.targets]
-            try:
-                for future in as_completed(futures, timeout=max(0.001, timeout_sec)):
-                    future.result()
-            except TimeoutError:
-                errors.append(f"target teardown exceeded {timeout_sec}s; abandoning the rest")
-                # Short grace: some "hung" kills finish right after the
-                # deadline. Wait a bounded moment so a kill that DOES complete
-                # is recorded as a real kill instead of a phantom "abandoned".
-                grace = min(5.0, max(1.0, timeout_sec * 0.05))
-                grace_deadline = time.monotonic() + grace
-                for future in futures:
-                    if future.done():
-                        continue
-                    remaining = grace_deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    try:
-                        future.result(timeout=remaining)
-                    except TimeoutError:
-                        break
-                    except Exception:  # noqa: BLE001 -- _kill already collected it
-                        pass
-                if any(not future.done() for future in futures):
-                    self.abandoned = True
-            finally:
-                pool.shutdown(wait=False)
-        for ref in reversed(self.checkpoints):
+        pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+        futures = [pool.submit(_kill, target) for target in targets]
+        try:
+            remaining = max(0.001, deadline - time.monotonic())
+            for future in as_completed(futures, timeout=remaining):
+                future.result()
+        except TimeoutError:
+            errors.append(f"target teardown exceeded {timeout_sec}s; abandoning the rest")
+            # Short grace: some "hung" kills finish right after the
+            # deadline. Wait a bounded moment so a kill that DOES complete
+            # is recorded as a real kill instead of a phantom "abandoned".
+            grace = min(5.0, max(1.0, timeout_sec * 0.05))
+            grace_deadline = time.monotonic() + grace
+            for future in futures:
+                if future.done():
+                    continue
+                remaining = grace_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    future.result(timeout=remaining)
+                except TimeoutError:
+                    break
+                except Exception:  # noqa: BLE001 -- _kill already collected it
+                    pass
+            if any(not future.done() for future in futures):
+                self.abandoned = True
+        finally:
+            pool.shutdown(wait=False)
+
+    def teardown(self, verbs: ProviderVerbs, *, timeout_sec: float = 300, concurrency: int = 32) -> list[str]:
+        """Reap all tracked resources; returns error strings (never raises).
+
+        Targets/checkpoints can still be registered by abandoned pump workers:
+        the loop re-snapshots until a pass finds none, then marks the pool
+        closed so any later registration is reaped immediately by its worker.
+        """
+        errors: list[str] = []
+        deadline = time.monotonic() + max(0.001, timeout_sec)
+        while True:
+            with self._lock:
+                targets = list(self.targets)
+                self.targets.clear()
+                if not targets:
+                    self._closed = True
+                    break
+            self._kill_targets(verbs, targets, deadline, timeout_sec, concurrency, errors)
+            if self.abandoned or time.monotonic() >= deadline:
+                with self._lock:
+                    late = list(self.targets)
+                    self.targets.clear()
+                    self._closed = True
+                if late:
+                    # Past the teardown budget: try the targets that landed
+                    # during the last pass once with a minimal budget instead
+                    # of dropping them silently.
+                    self._kill_targets(verbs, late, time.monotonic() + 0.001, 0.001, concurrency, errors)
+                break
+        with self._lock:
+            checkpoints = list(self.checkpoints)
+            self.checkpoints.clear()
+        for ref in reversed(checkpoints):
             try:
                 verbs.delete_snapshot(ref)
             except Exception as exc:  # noqa: BLE001
@@ -171,8 +234,6 @@ class SourcePool:
                     verbs.kill(slot.instance)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"kill source slot {slot.slot}: {exc}")
-        self.targets.clear()
-        self.checkpoints.clear()
         return errors
 
 
@@ -221,7 +282,9 @@ def _invoke(
     slot = pool.source(req.slot) if 0 <= req.slot < len(pool.sources) else None
     verb = op.verb
     if verb.value == "create":
-        profile = CreateProfile(template=None, image=req.image) if req.image else None
+        # multi_image boots from the request's image; keep the suite's boot
+        # resources/label instead of dropping them with a bare profile.
+        profile = replace(verbs.boot, template=None, image=req.image) if req.image else None
         return verbs.create(req.index, req.slot, profile=profile, origin=origin)
     if verb.value == "snapshot":
         with pool.slot_guard(req.slot):
@@ -270,7 +333,7 @@ def _error_result(op: Op, req: OpRequest, wl: Workload, verbs: ProviderVerbs, t0
     finished_at = time.perf_counter()
     return OpResult(
         operation=op.name,
-        template=verbs.boot.template,
+        template=None if req.image else verbs.boot.template,
         concurrency=wl.concurrency,
         request=req.index,
         slot=req.slot,
@@ -290,25 +353,35 @@ def _error_result(op: Op, req: OpRequest, wl: Workload, verbs: ProviderVerbs, t0
     )
 
 
-def _register_for_teardown(op: Op, result: OpResult, pool: SourcePool) -> None:
+def _register_for_teardown(op: Op, result: OpResult, verbs: ProviderVerbs, pool: SourcePool) -> None:
     """Track an undisposed product so teardown reaps it (fresh products only).
 
     rollback/pause/resume return the SOURCE (already owned by the pool) -- those
-    are skipped, or teardown would kill the same sandbox twice.
+    are skipped, or teardown would kill the same sandbox twice. A product that
+    finishes after teardown closed the pool (abandoned pump worker) is reaped
+    immediately instead of leaking.
     """
     if result.target is None:
         return
     if op.verb.value in ("create", "restore", "clone"):
-        pool.add_target(result.target)
+        if not pool.add_target(result.target):
+            try:
+                verbs.kill(result.target)
+            except Exception as exc:  # noqa: BLE001 -- late worker cleanup is best-effort
+                logger.warning("late target %s could not be killed: %s", getattr(result.target, "id", "?"), exc)
     elif op.verb.value == "snapshot":
-        pool.add_checkpoint(result.target)
+        if not pool.add_checkpoint(result.target):
+            try:
+                verbs.delete_snapshot(result.target)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("late snapshot %s could not be deleted: %s", result.target, exc)
 
 
 def _dispose(op: Op, result: OpResult, wl: Workload, verbs: ProviderVerbs, pool: SourcePool) -> OpResult:
     """Recycle the product synchronously when the workload asks for it (independent timing)."""
     recycle = wl.recycle if wl.recycle is not None else op.default_recycle
     if result.status is not Status.OK or result.target is None or not recycle:
-        _register_for_teardown(op, result, pool)
+        _register_for_teardown(op, result, verbs, pool)
         return result
     started = time.perf_counter()
     try:
@@ -320,7 +393,7 @@ def _dispose(op: Op, result: OpResult, wl: Workload, verbs: ProviderVerbs, pool:
     except Exception:  # noqa: BLE001 -- dispose failure never fails the operation
         result.dispose_status = "error"
         # A failed dispose would leak the product -- teardown must retry it.
-        _register_for_teardown(op, result, pool)
+        _register_for_teardown(op, result, verbs, pool)
     result.dispose_sec = time.perf_counter() - started
     return result
 
@@ -362,6 +435,9 @@ def pump(
     trial_deadline: float,
     fn,
     executor: ThreadPoolExecutor | None = None,
+    *,
+    drain_timeout_sec: float = 0.0,
+    pending_out: list[Future] | None = None,
 ) -> tuple[list[OpResult], bool]:
     """Run the request list under a bounded pool; the trial deadline never raises.
 
@@ -370,8 +446,10 @@ def pump(
     inside the timed window; without it pump owns a pool for this call.
     Requests still pending when the deadline passes are synthesized as TIMEOUT
     results (their futures cancelled), so the caller always receives exactly
-    one result per request and teardown can proceed. Returns
-    ``(results, timed_out)``.
+    one result per request and teardown can proceed. After the deadline pump
+    waits at most ``drain_timeout_sec`` for fast stragglers (never joining a
+    hung call) and reports the still-running futures in ``pending_out``.
+    Returns ``(results, timed_out)``.
     """
     if not requests:
         return [], False
@@ -416,12 +494,18 @@ def pump(
             logger.warning(
                 "trial deadline hit with %d request(s) unfinished; they are recorded as timeout", len(pending)
             )
-            # Join in-flight workers before we synthesize (the old `with` pool
-            # context did this), so a straggler that actually finished still
-            # lands instead of double-reporting. The deadline is gone, so this
-            # trial dispatches no further waves: shut the shared pool down too.
-            pool.shutdown(wait=True)
+            # Do NOT join in-flight workers: a hung provider call would block
+            # the driver past the trial deadline (process isolation is the kill
+            # boundary). Cancel queued work and stop the shared pool without
+            # waiting; wait only a bounded moment for fast stragglers so their
+            # targets land in the pool before teardown runs.
+            pool.shutdown(wait=False, cancel_futures=True)
             pool = None
+            running = [future for future in pending if not future.cancelled()]
+            if drain_timeout_sec > 0 and running:
+                wait(running, timeout=drain_timeout_sec)
+            if pending_out is not None:
+                pending_out.extend(future for future in running if not future.done())
         for future, req in pending.items():
             if future.done() and not future.cancelled():
                 try:
@@ -493,6 +577,8 @@ def verify_trial(
     verbs: ProviderVerbs,
     verification: Verification,
     token: str,
+    *,
+    pool: SourcePool | None = None,
 ) -> None:
     """Opt-in correctness check (marker / restore+marker / resume+marker); untimed from api_sec."""
     if verification.mode == "none" or op.verify_check is VerifyCheck.NONE:
@@ -505,7 +591,7 @@ def verify_trial(
     started = time.perf_counter()
     for result in targets:
         try:
-            ok = _verify_one(op, result, verbs, token)
+            ok = _verify_one(op, result, verbs, token, pool=pool)
         except Exception as exc:  # noqa: BLE001 -- a crashed check is a failed check
             logger.warning("verify failed for request %d: %s", result.request, exc)
             ok = False
@@ -515,7 +601,7 @@ def verify_trial(
         result.verify_sec = per_result
 
 
-def _verify_one(op: Op, result: OpResult, verbs: ProviderVerbs, token: str) -> bool:
+def _verify_one(op: Op, result: OpResult, verbs: ProviderVerbs, token: str, *, pool: SourcePool | None = None) -> bool:
     if op.verify_check is VerifyCheck.MARKER:
         return check_marker(verbs, result.target, token)
     if op.verify_check is VerifyCheck.RESTORE:
@@ -523,20 +609,34 @@ def _verify_one(op: Op, result: OpResult, verbs: ProviderVerbs, token: str) -> b
         ref = result.target
         if not isinstance(ref, str):
             return False
-        inst = verbs.provider.create_from_snapshot(
-            ref, 1_000_000 + result.request, metadata=verbs.tags, probe_ready=False
-        )
+        inst = None
         try:
+            inst = verbs.provider.create_from_snapshot(
+                ref,
+                _VERIFY_INDEX_BASE + result.request,
+                profile=verbs.boot,
+                metadata=verbs.tags,
+                probe_ready=False,
+            )
+            _ensure_real(inst, "create_from_snapshot")
             verbs.record_created(inst, "verify")
+            if pool is not None:
+                pool.add_target(inst)
             return check_marker(verbs, inst, token)
         finally:
-            try:
-                verbs.kill(inst)
-            except Exception:  # noqa: BLE001 -- teardown also reaps via targets? No: verify-only copy
-                logger.warning("verify restore copy %s could not be killed", getattr(inst, "id", "?"))
+            if inst is not None:
+                try:
+                    verbs.kill(inst)
+                except Exception:  # noqa: BLE001 -- teardown retries via pool.targets
+                    logger.warning("verify restore copy %s could not be killed", getattr(inst, "id", "?"))
+                else:
+                    if pool is not None:
+                        pool.remove_target(inst)
     if op.verify_check is VerifyCheck.RESUME:
-        # pause op: resume the paused source (destroys the paused state), then marker-check.
-        verbs.resume(result.request, result.target)
+        # pause op: resume the paused source (destroys the paused state), then
+        # marker-check. Call the provider directly: the readiness probe that
+        # verbs.resume adds is untimed verification work, not part of the check.
+        verbs.provider.resume(result.target)
         return check_marker(verbs, result.target, token)
     return False
 
@@ -606,7 +706,7 @@ def _warmup_workload(op: Op, wl: Workload, warmup: Warmup) -> Workload:
     concurrency = max(1, min(int(warmup.concurrency), requests))
     if op.source is Source.NONE:
         slots = 0
-    elif op.source_uses == 1:
+    elif op.source_uses == 1 or wl.restore_source == "independent":
         slots = requests
     else:
         slots = max(1, min(requests, concurrency))
@@ -625,6 +725,11 @@ def _warmup_workload(op: Op, wl: Workload, warmup: Warmup) -> Workload:
     )
 
 
+def _drain_timeout(timeouts: Timeouts) -> float:
+    """Bounded wait for in-flight workers after a deadline hit (never join a hung call)."""
+    return min(2.0, max(0.0, float(timeouts.teardown_sec)))
+
+
 def _warmup_requests(op: Op, wl: Workload, wlw: Workload) -> list[OpRequest]:
     """Warm-up requests in the dedicated index range (never colliding with
     measured/prepare indices); multi_image images round-robin."""
@@ -637,7 +742,7 @@ def _warmup_requests(op: Op, wl: Workload, wlw: Workload) -> list[OpRequest]:
                     index=_WARMUP_INDEX_BASE + i,
                     image=images[i % len(images)],
                     replica=i // len(images),
-                    wave=-1 if wl.flat else 0,
+                    wave=-1,
                 )
                 for i in range(n)
             ]
@@ -669,6 +774,8 @@ def run_warmup(
     results: list[OpResult] = []
     status = "ok"
     error: str | None = None
+    timed_out = False
+    pending_after_timeout: list[Future] = []
 
     def _fail(message: str) -> None:
         nonlocal status, error
@@ -690,7 +797,11 @@ def run_warmup(
                 deadline,
                 lambda req: _apply(op, req, wlw, verbs, pool, timeouts, origin="warmup"),
                 executor=executor,
+                drain_timeout_sec=_drain_timeout(timeouts),
+                pending_out=pending_after_timeout,
             )
+            if pending_after_timeout:
+                pool.abandoned = True
             failed = [r for r in results if r.status is not Status.OK]
             if timed_out or failed or len(results) != len(requests):
                 if failed:
@@ -705,6 +816,13 @@ def run_warmup(
         _fail(f"crash: {type(exc).__name__}: {exc}")
     finally:
         teardown_errors = pool.teardown(verbs, timeout_sec=timeouts.teardown_sec)
+        if timed_out or pool.abandoned:
+            try:
+                reclaimed = verbs.cleanup_managed()
+                if reclaimed:
+                    logger.warning("warm-up scoped cleanup reclaimed %d resource(s)", reclaimed)
+            except Exception as exc:  # noqa: BLE001 -- best-effort reap
+                logger.warning("warm-up scoped cleanup failed: %s", exc)
         if teardown_errors:
             # Unreaped warm-up resources share the namespace the measured
             # trial is about to use; that makes the measurement untrustworthy.
@@ -736,6 +854,7 @@ def run_trial(
     # One pool for the whole trial (warm-up included), so worker threads are
     # client scaffolding that already exists when the timed window opens.
     executor = ThreadPoolExecutor(max_workers=max(1, wl.concurrency))
+    measured_window_opened = False
     try:
         if warmup is not None and warmup.enabled and int(warmup.requests) > 0:
             outcome = run_warmup(op, warmup, wl, verbs, timeouts, token, executor=executor)
@@ -759,6 +878,7 @@ def run_trial(
             return result
         finally:
             result.setup_sec = time.perf_counter() - setup_started
+        measured_window_opened = True
         requests_per_wave = _build_waves(op, wl)
         total_requests = sum(len(wave) for wave in requests_per_wave)
         _prime_executor(executor, min(max(1, wl.concurrency), total_requests))
@@ -767,32 +887,45 @@ def run_trial(
         results: list[OpResult] = []
         timed_out = False
         for wave in requests_per_wave:
+            wave_pending: list[Future] = []
             wave_results, wave_timed_out = pump(
                 wave,
                 wl.concurrency,
                 deadline,
                 lambda req: _apply(op, req, wl, verbs, pool, timeouts),
                 executor=executor,
+                drain_timeout_sec=_drain_timeout(timeouts),
+                pending_out=wave_pending,
             )
             results.extend(wave_results)
             timed_out = wave_timed_out
             if timed_out:
                 # The trial deadline is gone; later waves must not dispatch.
+                if wave_pending:
+                    pool.abandoned = True
                 break
         result.results = results
         result.phase_wall_sec = _measured_window_end(results, timed_out, time.perf_counter()) - phase_started
         result.timed_out = timed_out
     finally:
-        # The trial dispatches no more requests past this point; join any
-        # in-flight worker (a timeout path may already have shut it down).
-        executor.shutdown(wait=True)
-        if op.hold is Hold.TEARDOWN and wl.hold_sec > 0:
+        # The trial dispatches no more requests past this point. Normal runs
+        # already consumed every future; on a deadline hit do not block on an
+        # in-flight provider call (process isolation is the kill boundary).
+        executor.shutdown(wait=False, cancel_futures=True)
+        if measured_window_opened and op.hold is Hold.TEARDOWN and wl.hold_sec > 0:
             # pause's Hold.TEARDOWN dwell: the fleet sits paused after the timed window.
             time.sleep(wl.hold_sec)
-        verify_trial(op, wl, result.results, verbs, verification, token)
+        verify_trial(op, wl, result.results, verbs, verification, token, pool=pool)
         teardown_started = time.perf_counter()
         teardown_errors = pool.teardown(verbs, timeout_sec=timeouts.teardown_sec)
         result.teardown_sec = time.perf_counter() - teardown_started
+        if result.timed_out or pool.abandoned:
+            try:
+                reclaimed = verbs.cleanup_managed()
+                if reclaimed:
+                    logger.warning("scoped cleanup after timeout reclaimed %d resource(s)", reclaimed)
+            except Exception as exc:  # noqa: BLE001 -- best-effort reap
+                logger.warning("scoped cleanup after timeout failed: %s", exc)
         # Sandboxes teardown could not kill (abandoned on timeout) still get a
         # ledger record -- the every-sandbox-accounted-for guarantee.
         verbs.flush_open_lifetimes("abandoned" if pool.abandoned else "open")
@@ -804,6 +937,14 @@ def run_trial(
     valid = result.failed == 0 and not result.timed_out
     if result.timed_out and result.invalid_reason is None:
         result.invalid_reason = "trial_timeout"
+    if result.failed > 0 and result.invalid_reason is None:
+        counts: dict[str, int] = {}
+        for failed_result in result.results:
+            if failed_result.status is not Status.OK:
+                key = failed_result.error_type or failed_result.status.value
+                counts[key] = counts.get(key, 0) + 1
+        dominant = max(counts, key=counts.get) if counts else "failed"
+        result.invalid_reason = f"requests_failed: {result.failed}/{result.attempted} ({dominant})"[:200]
     if (
         verification.mode != "none"
         and verification.strict

@@ -11,10 +11,10 @@ exists purely so:
 2. :class:`env_provider._ready.ReadyChecker` resolves the faststart probe
    (plain command responsiveness) if readiness dispatch is ever reached.
 
-Registration happens when the faststart package is imported (opt-in -- the
-kernel registry only learns ``faststart`` from a process that actually runs
-faststart). Importing this module is idempotent via the registry membership
-check below.
+Registration happens when the faststart CLI/preflight module is imported
+(opt-in -- the kernel registry only learns ``faststart`` from a process that
+actually runs faststart). Importing this module is idempotent via the registry
+membership check below.
 """
 from __future__ import annotations
 

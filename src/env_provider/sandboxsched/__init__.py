@@ -310,7 +310,10 @@ class SandboxSchedProvider(EnvironmentProvider):
         if state is None or state.sandbox_obj is None:
             raise RuntimeError(f"No sandboxsched handle for sandbox index {inst.index}")
         info = self.manager.submit(state.sandbox_obj.create_snapshot())
-        return str(getattr(info, "id", "") or "")
+        snapshot_ref = str(getattr(info, "snapshot_id", None) or getattr(info, "id", None) or "")
+        if not snapshot_ref:
+            raise RuntimeError(f"snapshot({inst.index}) returned no snapshot id")
+        return snapshot_ref
 
     def create_from_snapshot(
         self,

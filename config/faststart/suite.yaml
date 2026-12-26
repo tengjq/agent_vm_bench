@@ -1,69 +1,74 @@
-# faststart-bench suite — 控制面启停操作基准
+# faststart-bench suite - control-plane operation benchmark
 #
-# 快速跑（默认 fake，开箱即跑，无需后端/凭证）:
+# Quick start (default fake, runs out of the box, no backend/credentials):
 #   PYTHONPATH=src python3 -m bench_core.faststart.cli \
 #     --suite config/faststart/suite.yaml --output-root results/fs-suite
 #
-# 接真实后端 = 改下面 provider: 一行（如 aenv；或用 --provider aenv 覆盖，
-# boot 模板会从该 provider 块重新派生）。凭证不在本文件：
-#   aenv/e2b  → ~/.e2b/config.json（{"teamApiKey": "e2b_..."}）
-#   sandboxsched → shell 环境变量 OPEN_SANDBOX_API_KEY
+# Real backend = change the provider: line below (e.g. aenv; or override with
+# --provider aenv, and the boot template is re-derived from that provider block).
+# Credentials do not live in this file:
+#   aenv/e2b  -> ~/.e2b/config.json ({"teamApiKey": "e2b_..."})
+#   sandboxsched -> shell env OPEN_SANDBOX_API_KEY
 
-provider: fake           # 默认 fake 开箱即跑（Tier 0，无 SDK/凭证）；真实后端在这里改成
-                          # aenv / aenv-go / sandboxsched / docker / e2b / cubesandbox
-isolation: auto           # auto = fake/docker 进程内，其余每 trial 子进程（卡死可杀）
-cooldown_sec: 5           # 每个 trial 回收后、下一个 trial 开始前的 calm-down 秒数
-                          # （回收抖动会影响下一批测量；--cooldown-sec 可覆盖）
-warmup:                   # 每个 trial 在计时窗口前，先预热“本 trial 要测的那个操作”
-                          # （如 create 就预热 create、snapshot 就预热 snapshot）；
-                          # 预热在同一子进程/同一 client 上执行，不计入任何统计。
-  enabled: true           # 全局开关；代码默认关，本套件默认开（--warmup N / --no-warmup 可覆盖）
-  requests: 1             # 预热请求数；数字，或 auto = 跟随该 trial 的 requests
-  concurrency: 1          # 预热并发；数字，或 auto = 跟随该 trial 的 concurrency
-                          # 预热失败 → 该 trial 直接 invalid（不发测量请求）；
-                          # 成本：每 trial 多 1 次同操作调用（高并发可设 auto/auto）
-max_live: null            # 可选：估算存活峰值超过它就拒绝运行（保护后端）
-# base_config: "bench.yaml" # 可选：provider 连接块放在外部 YAML（bench-core 同款
-#                           #   配置）；本文件里的同名 provider 块优先级更高
-# templates: ["tpl-a", "tpl-b"]  # 可选：多模板轴——对非 multi_image 操作做笛卡尔积，
-#                                #   每个 trial 固定一个模板（summary/sandboxes 有 template 列）
+provider: fake           # default fake runs out of the box (Tier 0, no SDK/credentials);
+                          # for a real backend set aenv / aenv-go (gitcode mainline) /
+                          # sandboxsched / docker / e2b / cubesandbox
+isolation: auto           # auto = fake in-process; every real backend (including docker)
+                          # runs each trial in a subprocess so a hung call can be killed
+                          # (explicit inprocess is rejected for non-fake backends)
+cooldown_sec: 5           # calm-down seconds after each trial's teardown, before the next
+                          # (reaping churn skews the next batch; --cooldown-sec overrides)
+warmup:                   # before each trial's timed window, warm up the SAME operation
+                          # (create warms create, snapshot warms snapshot, ...);
+                          # runs in the same child process/client and is excluded from stats.
+  enabled: true           # global switch; code default OFF, shipped suites ON (--warmup N / --no-warmup override)
+  requests: 1             # warm-up requests; number or auto = follow the trial's requests
+  concurrency: 1          # warm-up concurrency; number or auto = follow the trial's concurrency
+                          # warm-up failure -> the trial is invalid (no measured requests sent);
+                          # cost: one extra same-op call per trial (use auto/auto at high concurrency)
+max_live: null            # optional: refuse to run when the estimated live peak exceeds this
+# base_config: "bench.yaml" # optional: provider connection blocks in an external YAML
+#                           #   (same shape as bench-core); inline blocks here win
+# templates: ["tpl-a", "tpl-b"]  # optional multi-template axis: Cartesian product over
+#                                #   non-multi_image operations; each trial pins one template
+#                                #   (summary/sandboxes carry a template column)
 
-# ══════════════════ provider 连接块（只读被选中的那块）══════════════════
+# ================== provider connection blocks (only the selected one is read) ==================
 
-fake:                     # 默认后端（Tier 0）：内存模拟，无 SDK、无凭证
+fake:                     # default backend (Tier 0): in-memory simulation, no SDK/credentials
   template: "1vcpu-1gib"
 
-aenv:                     # AENV 服务（E2B 兼容 REST），本机 :8000
+aenv:                     # AENV service (E2B-compatible REST), local :8000
   template: "swerebench-arm64-aftership-clickhouse-sql-parser"
-                          # 模板名字：服务端 GET /templates 的 names 字段；
-                          # 本机部署注册的就是这个名字（创建/快照/恢复均实测）
-  create_timeout: 86400   # 服务端沙箱 TTL（秒）
+                          # template name: names field of GET /templates;
+                          # this deployment's registered name (create/snapshot/restore all live-tested)
+  create_timeout: 86400   # server-side sandbox TTL (seconds)
   sandbox_ids_file: "sandboxs_fs_aenv.txt"
-  # snapshot_dir: "..."   # 可选：挂起快照统计目录（AENV 宿主路径）
-  # aenv_home_path: "..." # 可选：AENV home（持久化沙箱树位置）
-  # ccl_bind: false       # 可选：AENV 宿主侧 CCL/NUMA 亲和（需 root）
+  # snapshot_dir: "..."   # optional: host path of persisted snapshot stats (AENV)
+  # aenv_home_path: "..." # optional: AENV home (persisted sandbox tree location)
+  # ccl_bind: false       # optional: AENV host-side CCL/NUMA affinity (needs root)
   env:
-    E2B_API_URL: "http://localhost:8000"       # 控制面（创建/暂停/恢复）
-    E2B_SANDBOX_URL: "http://127.0.0.1:8000"   # 数据面（envd 代理，exec 探测走这里，必须可达）
-    E2B_API_KEY: "your_e2b_api_key_here"       # 占位符 → 回退 ~/.e2b/config.json
+    E2B_API_URL: "http://localhost:8000"       # control plane (create/pause/resume)
+    E2B_SANDBOX_URL: "http://127.0.0.1:8000"   # data plane (envd proxy; exec probes use this, must be reachable)
+    E2B_API_KEY: "your_e2b_api_key_here"       # placeholder -> falls back to ~/.e2b/config.json
     E2B_ACCESS_TOKEN: "your_e2b_access_token_here"
     E2B_DOMAIN: "e2b.app"
 
-aenv_go:                  # AENV Go worker 客户端（gitcode 主线），空块 = 继承上面的 aenv 块
-  # go_client_bin: "/path/to/go-client/bin"  # 可选：worker 二进制路径（默认 build.sh 产物）
-  # 前提：bash go-client/build.sh（缺二进制直接报错，不回退 e2b SDK）
+aenv_go:                  # AENV Go worker client (gitcode mainline only); empty block = inherit the aenv block above
+  # go_client_bin: "/path/to/go-client/bin"  # optional: worker binary path (default: build.sh output)
+  # prerequisite: bash go-client/build.sh (missing binary fails fast; no fallback to e2b SDK)
 
-sandboxsched:             # OpenSandbox 服务（快照/恢复/多镜像也支持）
+sandboxsched:             # OpenSandbox service (snapshot/restore/multi-image supported)
   template: "python:3.11"
   sandbox_ttl: 86400
-  sandbox_group: "sg-faststart"     # 必填：extensions.sandboxGroup，缺了服务端 400
-  domain: "localhost:8080"          # OpenSandbox 服务器地址
+  sandbox_group: "sg-faststart"     # required: extensions.sandboxGroup; server returns 400 if missing
+  domain: "localhost:8080"          # OpenSandbox server address
   protocol: "http"
-  ready_timeout: 300                # 可选：创建后端点发布等待（大舰队调大）
-  # sandbox_ids_file: "sandboxs_sched.txt"  # 可选：detect 模式落盘文件
-  # api_key: "your_key_here"        # 可选：服务端开鉴权才需要
-  # use_server_proxy: false         # 可选：端点不可直连时走服务端代理
-  # envd_port: 49983                # 可选：沙箱内 envd 端口
+  ready_timeout: 300                # optional: endpoint publish wait after create (raise for large fleets)
+  # sandbox_ids_file: "sandboxs_sched.txt"  # optional: detect-mode IDs file
+  # api_key: "your_key_here"        # optional: only needed when the server enables auth
+  # use_server_proxy: false         # optional: go through the server proxy when endpoints are not directly reachable
+  # envd_port: 49983                # optional: envd port inside the sandbox
   resource:
     cpu: "1"
     memory: "2Gi"
@@ -83,103 +88,104 @@ e2b:
     E2B_API_KEY: "your_e2b_api_key_here"
     E2B_DOMAIN: "e2b.app"
 
-cubesandbox:              # CubeSandbox 服务（create/pause/resume；SDK 0.7.0）
-  template: "your-template-id"      # 模板 ID（或 env.CUBE_TEMPLATE_ID）
-  timeout: 86400                    # 沙箱空闲 TTL（秒）
-  request_timeout: 30               # SDK 控制面 HTTP 超时（秒）
+cubesandbox:              # CubeSandbox service (create/pause/resume; SDK 0.7.0)
+  template: "your-template-id"      # template ID (or env.CUBE_TEMPLATE_ID)
+  timeout: 86400                    # sandbox idle TTL (seconds)
+  request_timeout: 30               # SDK control-plane HTTP timeout (seconds)
   env:
     CUBE_API_URL: "http://127.0.0.1:3000"
     CUBE_API_KEY: "your_key_here"
     CUBE_SANDBOX_DOMAIN: "cube.app"
 
-# ══════════════════ 操作（8 个，全部启用）══════════════════
-# 每个操作一段，键一行一个（不要写成 {…} 内联）；每个键的作用见行尾注释。
-# 想只跑部分操作：注释掉对应块，或命令行 --operations create,restore 过滤。
-# 后端不支持的操作自动跳过（rollback 目前如此；--strict 则报错）；键写错直接报错。
+# ================== operations (all 8 enabled) ==================
+# One block per operation, one key per line (no inline {...}); see the inline comments for each key.
+# To run a subset: comment out blocks, or filter with --operations create,restore.
+# Operations unsupported by the backend are skipped automatically (rollback today; --strict makes it an error);
+# an unknown key fails immediately.
 
 operations:
-  create:                    # 反复创建同一模板，测创建时延与吞吐（需要 EphemeralCapable）
-    concurrency: [1, 2]      # 并发梯度：每个值一个 trial
-    requests: [4, 8]         # 请求数列表：与 concurrency 按 grid 配对
-    grid: zip                # zip=按位配对 → (1,4) (2,8)，共 2 个 trial；
-                             #   product=全叉积 → (1,4)(1,8)(2,4)(2,8)，共 4 个（默认）；
-                             #   不给 requests 时 grid 不生效（请求数 = slots × iterations）
-    recycle: false           # 逐请求回收；默认 false = 产物留到本批 teardown 统一回收
+  create:                    # repeatedly create the same template: create latency and throughput (needs EphemeralCapable)
+    concurrency: [1, 2]      # concurrency sweep: one trial per value
+    requests: [4, 8]         # request counts: paired with concurrency by grid
+    grid: zip                # zip = elementwise pairing -> (1,4) (2,8), 2 trials;
+                             #   product = full cross product -> (1,4)(1,8)(2,4)(2,8), 4 trials (default);
+                             #   grid has no effect without requests (requests = slots x iterations)
+    recycle: false           # per-request recycle; default false = keep products for batch teardown
 
-  multi_image:               # 多镜像冷/热启动，测镜像分发与缓存（EphemeralCapable + 镜像清单）
-    # 列表 = 多个镜像组；每组可再配 replicas / concurrency 列表。
-    # replicas 和 concurrency 一样支持列表，配对方式由 grid 决定：
-    #   grid: product（默认）= 全叉积；grid: zip = 按位配对（两列表等长）。
-    # 每个 (组 × 并发 × replicas) 组合是一个 trial，全部按顺序依次执行。
-    # schedule: flat = 不分冷/热波：镜像数 × replicas 个沙箱全部按 concurrency
-    #   并发出队（就是"按并发数拉起，总共 replicas×镜像数"）；
-    #   schedule: waves（默认）= 波 0 冷、后续波热，波间串行。
-    - image_list_file: images.txt   # 第 1 组：模板名与快照 ID 各一行（同一模板，见 images.txt）
-      replicas: [1, 2]              # 每镜像副本数（列表 → 参与网格）
-      concurrency: [1, 2]           # 同时在飞上限
-      grid: zip                     # 按位配对 → (1,1) (2,2) 共 2 个 trial；改 product 则 4 个
+  multi_image:               # multi-image cold/warm start: image distribution and cache (EphemeralCapable + image list)
+    # list = multiple image sets; each set can also sweep replicas / concurrency.
+    # replicas and concurrency both accept lists, paired by grid:
+    #   grid: product (default) = full cross product; grid: zip = elementwise pairing (equal-length lists).
+    # Each (set x concurrency x replicas) combination is a trial, executed sequentially.
+    # schedule: flat = no cold/warm waves: images x replicas sandboxes all dispatch at
+    #   concurrency (launch up to concurrency at once, replicas x images total);
+    #   schedule: waves (default) = wave 0 cold, later waves warm, serial between waves.
+    - image_list_file: images.txt   # set 1: template names and snapshot IDs, one per line (same template, see images.txt)
+      replicas: [1, 2]              # replicas per image (list -> participates in grid)
+      concurrency: [1, 2]           # in-flight limit
+      grid: zip                     # elementwise pairing -> (1,1) (2,2), 2 trials; product gives 4
       schedule: flat
-    - image_list_file: images.txt   # 第 2 组：更大副本量
+    - image_list_file: images.txt   # set 2: larger replica count
       replicas: [4]
       concurrency: [2]
       schedule: flat
 
-  snapshot:                  # 给运行中的沙箱打检查点（CheckpointCapable）
-    concurrency: [2]         # 并发梯度；slots 默认=concurrency → prepare 先建 2 个源，再 2 路并行打快照
-    slots: 2                 # 源沙箱数（prepare 阶段创建，不计入计时窗口）
-    iterations: 1            # 每请求重复次数；不给 requests 时请求数 = slots × iterations
-    repeats: 1               # 整个 trial 重复次数（结果并列输出）
-    verify: none             # none|sample|all：sample/all 开启 marker 校验（额外负载）
+  snapshot:                  # checkpoint a running sandbox (CheckpointCapable)
+    concurrency: [2]         # concurrency sweep; slots defaults to concurrency -> prepare creates 2 sources, then 2 parallel snapshots
+    slots: 2                 # number of source sandboxes (created in prepare, outside the timed window)
+    iterations: 1            # repeats per request; without requests, requests = slots x iterations
+    repeats: 1               # repeat the whole trial this many times (results listed side by side)
+    verify: none             # none|sample|all: sample/all enable marker verification (extra load)
 
-  restore:                   # 从检查点新起沙箱（CheckpointCapable）
-    concurrency: [2]         # 2 路并行恢复；shared 模式下 slots 默认=concurrency（准备 2 个源快照）
+  restore:                   # boot a new sandbox from a checkpoint (CheckpointCapable)
+    concurrency: [2]         # 2 parallel restores; in shared mode slots defaults to concurrency (prepare 2 source snapshots)
     requests: [4]
-    restore_source: shared   # shared=多请求共享同一快照并发恢复；independent=各自快照
-    verify: none             # 校验 restore 出来的沙箱里 marker 是否带回
+    restore_source: shared   # shared = many requests share one snapshot and restore concurrently; independent = own snapshot each
+    verify: none             # verify that the marker was carried into the restored sandbox
 
-  rollback:                  # 原地回退到检查点（RollbackCapable；当前无后端声明→自动跳过）
+  rollback:                  # roll back in place to a checkpoint (RollbackCapable; no backend declares it yet -> auto-skipped)
     concurrency: [1]
 
-  clone:                     # fork 运行中的沙箱成新沙箱（CloneCapable）
-    concurrency: [2]         # 2 路并行 fork（AENV 同一源不允许并发 fork，所以要 2 个源）
-    slots: 2                 # prepare 先建 2 个源沙箱，每个源串行 fork，源间并行
+  clone:                     # fork a running sandbox into a new sandbox (CloneCapable)
+    concurrency: [2]         # 2 parallel forks (AENV disallows concurrent forks of one source, so 2 sources)
+    slots: 2                 # prepare creates 2 source sandboxes; each source forks serially, sources in parallel
     requests: [4]
     verify: none
 
-  pause:                     # 挂起沙箱（LifecycleCapable）
+  pause:                     # suspend a sandbox (LifecycleCapable)
     concurrency: [1]
-    slots: 1                 # 源沙箱数（默认=concurrency）；requests 必须 ≤ slots（一个源只服务一次）
-    hold_sec: 5              # 挂起停留秒数（会体现在 alive_sec 里）
-    verify: none             # 校验恢复后 marker 是否还在
+    slots: 1                 # number of source sandboxes (default = concurrency); requests must be <= slots (one source serves once)
+    hold_sec: 5              # dwell seconds while paused (shows up in alive_sec)
+    verify: none             # verify the marker survives resume
 
-  resume:                    # 恢复挂起的沙箱（LifecycleCapable）
+  resume:                    # resume a paused sandbox (LifecycleCapable)
     concurrency: [1]
     slots: 1
     hold_sec: 5
     verify: none
 
-# ══════════════════ 就绪探测（驱动侧，provider 一律不做内部等待）══════════════════
+# ================== readiness probe (driver-side; providers never wait internally) ==================
 
 readiness:
-  enabled: true           # false = 不做就绪探测（usable_sec 记 fallback，不阻塞）
-  interval_start_ms: 100  # 首次探测延迟
-  backoff: 1.5            # 退避系数
-  interval_max_ms: 1000   # 间隔上限
-  timeout_sec: 300        # 单请求探测预算，超时记 timeout
-  probe_command: "true"   # exit 0 即"可用"；业务就绪换成更强的命令
+  enabled: true           # false = skip readiness probes (usable_sec recorded as fallback, no blocking)
+  interval_start_ms: 100  # first probe delay
+  backoff: 1.5            # backoff factor (> 1)
+  interval_max_ms: 1000   # interval cap
+  timeout_sec: 300        # per-request probe budget; timeout is recorded as timeout
+  probe_command: "true"   # exit 0 means ready; replace with a stronger business-readiness command
 
-# ══════════════════ 超时（秒）══════════════════
+# ================== timeouts (seconds) ==================
 
 timeouts:
-  request_sec: 300        # 单请求看门狗（api_sec + 探测预算）
-  trial_sec: 3600         # 整 trial 截止
-  teardown_sec: 300       # 回收预算
-  interrupt_grace_sec: 30 # SIGTERM 宽限
-  child_startup_sec: 60   # 子进程启动余量
+  request_sec: 300        # per-request watchdog (api_sec + probe budget)
+  trial_sec: 3600         # whole-trial deadline
+  teardown_sec: 300       # teardown budget
+  interrupt_grace_sec: 30 # SIGTERM grace
+  child_startup_sec: 60   # child process startup margin
 
-# ══════════════════ 正确性校验（默认关）══════════════════
+# ================== verification (off by default) ==================
 
 verification:
   default_mode: none      # none | sample | all
-  samples: 3              # sample 模式抽查条数
-  strict: true            # 校验失败 → trial 无效
+  samples: 3              # sample-mode check count
+  strict: true            # verification failure -> trial invalid

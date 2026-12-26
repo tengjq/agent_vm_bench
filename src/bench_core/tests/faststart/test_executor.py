@@ -10,8 +10,11 @@ import pytest
 from bench_core.faststart.executor import (
     MARKER_PATH,
     SourcePool,
+    _VERIFY_INDEX_BASE,
+    _invoke,
     _measured_window_end,
     _prime_executor,
+    _register_for_teardown,
     check_marker,
     pump,
     run_trial,
@@ -489,25 +492,45 @@ def test_pump_owns_its_pool_by_default():
     assert sorted(r.request for r in results) == [0, 1, 2]
 
 
-def test_pump_deadline_synthesizes_unstarted_request():
+def test_pump_deadline_synthesizes_without_joining_hung_worker():
     executor = ThreadPoolExecutor(max_workers=1)
+    release = threading.Event()
     reqs = [OpRequest(index=0), OpRequest(index=1)]
 
     def slow(req):
-        time.sleep(0.15)
+        release.wait(timeout=2.0)
+        return _ok_result(req)
+
+    pending = []
+    try:
+        started = time.monotonic()
+        results, timed_out = pump(reqs, 1, time.monotonic() + 0.02, slow, executor=executor, pending_out=pending)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+    assert timed_out is True
+    assert elapsed < 0.5, "pump must return at the deadline, not join a hung provider call"
+    assert sorted(r.request for r in results) == [0, 1]
+    assert all(r.status is Status.TIMEOUT for r in results)
+    assert all(r.finished_at == 0.0 for r in results)
+    assert len(pending) == 1, "the still-running in-flight worker is reported as abandoned"
+
+
+def test_pump_bounded_drain_collects_fast_straggler():
+    executor = ThreadPoolExecutor(max_workers=1)
+    reqs = [OpRequest(index=0)]
+
+    def slow(req):
+        time.sleep(0.05)
         return _ok_result(req)
 
     try:
-        results, timed_out = pump(reqs, 1, time.monotonic() + 0.02, slow, executor=executor)
+        results, timed_out = pump(reqs, 1, time.monotonic() + 0.01, slow, executor=executor, drain_timeout_sec=0.5)
     finally:
-        executor.shutdown()
+        executor.shutdown(wait=True)
     assert timed_out is True
-    # The in-flight call still lands (the pool joins before synthesizing);
-    # the queued, cancelled one is synthesized with no finish stamp.
-    statuses = sorted(r.status.value for r in results)
-    assert statuses == ["ok", "timeout"]
-    synthesized = [r for r in results if r.status is Status.TIMEOUT]
-    assert synthesized and synthesized[0].finished_at == 0.0
+    assert results[0].status is Status.OK
 
 
 def test_trial_records_finish_stamps():
@@ -518,3 +541,242 @@ def test_trial_records_finish_stamps():
     assert result.valid is True
     assert all(r.finished_at > 0.0 for r in result.results)
     assert result.phase_wall_sec >= 0.0
+
+
+def test_marker_execs_carry_explicit_timeout():
+    class _RecordingFake(MarkerFake):
+        def __init__(self):
+            super().__init__()
+            self.timeouts = []
+
+        def exec(self, inst, command, *, timeout=None, cwd=None, env=None):
+            self.timeouts.append(timeout)
+            return super().exec(inst, command, timeout=timeout, cwd=cwd, env=env)
+
+    p = _RecordingFake()
+    verbs = ProviderVerbs(p, CreateProfile(template="t1"), {}, Readiness())
+    inst = p.create_one(1)
+    write_marker(verbs, inst, "tok")
+    assert check_marker(verbs, inst, "tok") is True
+    assert p.timeouts and all(isinstance(t, int) and t > 0 for t in p.timeouts)
+
+
+def test_verify_restore_copy_uses_separate_index_and_registers_with_pool():
+    """The verify restore copy must not collide with warm-up indices and must
+    enter the lifetime ledger + pool so a failed kill is retried by teardown."""
+
+    class _IndexFake(MarkerFake):
+        def __init__(self):
+            super().__init__()
+            self.verify_indices = []
+
+        def create_from_snapshot(self, ref, index, **kwargs):
+            self.verify_indices.append(index)
+            return super().create_from_snapshot(ref, index, **kwargs)
+
+    p = _IndexFake()
+    verbs = ProviderVerbs(p, CreateProfile(template="t1"), {}, Readiness(), operation="snapshot")
+    src = p.create_one(1)
+    write_marker(verbs, src, "token")
+    ref = p.snapshot(src)
+    result = OpResult("snapshot", 1, 1, 0, 0.1, 0.2, "native", 1, 0.0, Status.OK, None, None, target=ref)
+    pool = SourcePool(0)
+    original_kill = p.kill_one
+    calls = {"n": 0}
+
+    def flaky_kill(inst):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("kill failed")
+        return original_kill(inst)
+
+    p.kill_one = flaky_kill  # type: ignore[method-assign]
+    verify_trial(
+        OPERATIONS["snapshot"],
+        Workload(1, slots=0, requests=1),
+        [result],
+        verbs,
+        Verification(mode="sample"),
+        "token",
+        pool=pool,
+    )
+    assert result.verify_status is VerifyStatus.OK
+    assert p.verify_indices == [_VERIFY_INDEX_BASE + result.request]
+    assert p.verify_indices[0] != 1_000_000 + result.request
+    # The failed verify kill left the copy in the pool; teardown retries it.
+    assert len(pool.targets) == 1
+    assert pool.teardown(verbs, timeout_sec=5) == []
+    assert any(entry["origin"] == "verify" and entry["kill_status"] == "ok" for entry in verbs.lifetimes())
+
+
+def test_failed_requests_set_invalid_reason_from_dominant_error_type():
+    class _BoomFake(FakeProvider):
+        def create_one(self, index, **kwargs):
+            raise RuntimeError("backend exploded")
+
+    p = _BoomFake()
+    verbs = _verbs(p)
+    wl = Workload(concurrency=1, slots=0, requests=2)
+    result = run_trial(OPERATIONS["create"], wl, verbs, Timeouts(trial_sec=10), Readiness(), Verification())
+    assert result.valid is False
+    assert result.failed == 2
+    assert result.invalid_reason is not None
+    assert "RuntimeError" in result.invalid_reason
+    assert "2/2" in result.invalid_reason
+
+
+def test_source_pool_rejects_late_targets_after_teardown():
+    """A target registered after teardown finished must be reported to its
+    worker (which reaps it immediately) instead of silently leaking."""
+    p = FakeProvider()
+    verbs = _verbs(p)
+    pool = SourcePool(0)
+    assert pool.teardown(verbs, timeout_sec=5) == []
+    inst = p.create_one(1)
+    assert pool.add_target(inst) is False
+
+
+def test_late_dispose_after_teardown_kills_immediately():
+    p = FakeProvider()
+    verbs = _verbs(p)
+    pool = SourcePool(0)
+    assert pool.teardown(verbs, timeout_sec=5) == []
+    inst = p.create_one(1)
+    verbs.record_created(inst, "request")
+    result = OpResult("create", 1, 1, 0, 0.1, None, None, 0, 0.0, Status.OK, None, None, target=inst)
+    _register_for_teardown(OPERATIONS["create"], result, verbs, pool)
+    assert inst.is_alive is False
+    assert verbs.lifetimes()[-1]["kill_status"] == "ok"
+
+
+def test_late_kill_cannot_downgrade_a_closed_ledger_row():
+    """A worker's failed kill racing teardown must not overwrite an ok row."""
+    p = FakeProvider()
+    verbs = _verbs(p)
+    inst = verbs.create(1).target
+    verbs.kill(inst)
+    closed = verbs.lifetimes()[-1]
+
+    class _BoomKill:
+        def kill_one(self, inst):  # noqa: ARG002
+            raise AssertionError("a closed sandbox must not be killed again")
+
+    verbs.provider = _BoomKill()
+    verbs.kill(inst)  # idempotent once closed ok: no backend call, no ledger change
+    verbs._record_killed(inst.id, "error")  # a racing worker must not downgrade the row
+    verbs._record_killed(inst.id, "ok")  # nor wipe alive_sec with a second ok
+    assert verbs.lifetimes()[-1]["kill_status"] == "ok"
+    assert verbs.lifetimes()[-1]["alive_sec"] == closed["alive_sec"]
+
+
+def test_run_trial_deadline_straggler_target_is_reaped():
+    """A create finishing after the deadline (abandoned pump worker) must not leak:
+    the closed pool makes the worker reap its target immediately."""
+
+    class _SlowCreateFake(FakeProvider):
+        def create_one(self, index, **kwargs):
+            if index == 1:
+                time.sleep(0.2)
+            return super().create_one(index, **kwargs)
+
+    p = _SlowCreateFake()
+    verbs = _verbs(p)
+    wl = Workload(concurrency=2, slots=0, requests=2)
+    result = run_trial(
+        OPERATIONS["create"],
+        wl,
+        verbs,
+        Timeouts(trial_sec=0.01, teardown_sec=0.05),
+        Readiness(),
+        Verification(),
+    )
+    assert result.timed_out is True
+    time.sleep(0.4)  # let the abandoned straggler finish and reap itself
+    assert p._instances
+    assert all(not inst.is_alive for inst in p._instances.values())
+    entries = {entry["sandbox_id"]: entry for entry in verbs.lifetimes()}
+    assert entries["fake-1"]["kill_status"] == "ok"
+
+
+def test_multi_image_create_profile_keeps_boot_resources():
+    p = FakeProvider()
+    seen = {}
+    original_create = p.create_one
+
+    def recording_create(index, *, profile=None, **kwargs):
+        seen["profile"] = profile
+        return original_create(index, profile=profile, **kwargs)
+
+    p.create_one = recording_create  # type: ignore[method-assign]
+    boot = CreateProfile(label="default", template="t1", resources={"cpu": "2"})
+    verbs = ProviderVerbs(p, boot, {}, Readiness(), operation="multi_image")
+    wl = Workload(concurrency=1, slots=0, requests=1, images=("img-a",))
+    _invoke(OPERATIONS["multi_image"], OpRequest(index=3, image="img-a"), wl, verbs, SourcePool(0))
+    assert seen["profile"].template is None
+    assert seen["profile"].image == "img-a"
+    assert seen["profile"].resources == {"cpu": "2"}
+
+
+def test_flush_preserves_failed_kill_status():
+    p = FakeProvider()
+    verbs = _verbs(p)
+    inst = verbs.create(1).target
+
+    class _BoomKill:
+        def kill_one(self, inst):  # noqa: ARG002
+            raise RuntimeError("kill failed")
+
+    verbs.provider = _BoomKill()
+    with pytest.raises(RuntimeError):
+        verbs.kill(inst)
+    verbs.flush_open_lifetimes("abandoned")
+    entry = verbs.lifetimes()[-1]
+    assert entry["kill_status"] == "error"
+    assert entry["sandbox_id"] == inst.id
+
+
+def test_resume_verification_calls_provider_resume_without_probe():
+    p = MarkerFake()
+    verbs = ProviderVerbs(p, CreateProfile(template="t1"), {}, Readiness(), operation="pause")
+    inst = p.create_one(1)
+    write_marker(verbs, inst, "tok")
+    calls = []
+    original_exec = p.exec
+
+    def recording_exec(inst, command, **kwargs):
+        calls.append(command)
+        return original_exec(inst, command, **kwargs)
+
+    p.exec = recording_exec  # type: ignore[method-assign]
+    result = OpResult("pause", 1, 1, 0, 0.1, None, None, 0, 0.0, Status.OK, None, None, target=inst)
+    verify_trial(
+        OPERATIONS["pause"],
+        Workload(1, slots=1, requests=1),
+        [result],
+        verbs,
+        Verification(mode="sample"),
+        "tok",
+    )
+    assert result.verify_status is VerifyStatus.OK
+    # Direct provider.resume: no readiness probe ("true") exec inside verification.
+    assert calls == [f"cat {MARKER_PATH}"]
+
+
+def test_teardown_kills_targets_registered_while_killing():
+    p = FakeProvider()
+    verbs = _verbs(p)
+    pool = SourcePool(0)
+    first = p.create_one(1)
+    late = p.create_one(2)
+    original_kill = p.kill_one
+
+    def killing(inst):
+        if inst.index == 1:
+            pool.add_target(late)
+        return original_kill(inst)
+
+    p.kill_one = killing  # type: ignore[method-assign]
+    pool.add_target(first)
+    assert pool.teardown(verbs, timeout_sec=5) == []
+    assert first.is_alive is False
+    assert late.is_alive is False

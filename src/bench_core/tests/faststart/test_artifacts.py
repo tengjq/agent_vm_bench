@@ -7,6 +7,7 @@ import pytest
 
 from bench_core.faststart.artifacts import (
     _sandbox_rows,
+    aggregate_trials,
     flat_stats_row,
     flat_trial_row,
     write_stats_csv,
@@ -104,7 +105,7 @@ def test_sandbox_rows_join_the_creating_call():
     assert created["create_s"] == 0.42
     assert created["usable_s"] == 0.77
     assert created["alive_s"] == 1.5
-    assert created["cold_warm"] == "cold"  # wave 0
+    assert created["cold_warm"] == ""  # create has no wave semantics (even with wave=0)
     source = by_id["fake-src"]
     assert source["create_s"] is None  # prepare origin: created untimed
     assert source["alive_s"] == 9.0
@@ -243,3 +244,37 @@ def test_write_summary_csv_is_the_overall_summary(tmp_path):
     )
     assert stats_header.index("total_s") < stats_header.index("trial_dir")
     assert stats_header.endswith("trial_dir")
+
+
+def test_sandbox_rows_cold_warm_only_for_multi_image_waves():
+    """cold_warm is multi_image wave semantics: cold for wave 0, warm for later
+    waves, blank for schedule: flat (wave=-1) and for every non-multi_image op."""
+    lifetimes = [{"sandbox_id": f"s{i}", "origin": "request", "alive_sec": 1.0, "kill_status": "ok"} for i in range(4)]
+    results = [
+        OpResult("multi_image", 1, 0, -1, 0.1, 0.2, "native", 1, 0.0, Status.OK, None, None, wave=0),
+        OpResult("multi_image", 1, 1, -1, 0.1, 0.2, "native", 1, 0.0, Status.OK, None, None, wave=1),
+        OpResult("multi_image", 1, 2, -1, 0.1, 0.2, "native", 1, 0.0, Status.OK, None, None, wave=-1),
+        OpResult("restore", 1, 3, -1, 0.1, 0.2, "native", 1, 0.0, Status.OK, None, None, wave=0),
+    ]
+    for i, r in enumerate(results):
+        r.target = type("_T", (), {"id": f"s{i}"})()
+    rows = {row["sandbox_id"]: row for row in _sandbox_rows(results, lifetimes)}
+    assert rows["s0"]["cold_warm"] == "cold"
+    assert rows["s1"]["cold_warm"] == "warm"
+    assert rows["s2"]["cold_warm"] == ""  # flat dispatch has no wave semantics
+    assert rows["s3"]["cold_warm"] == ""  # restore is not a wave operation
+
+
+def test_verify_restore_copies_are_excluded_from_measured_lifetime_stats():
+    """Verify restore copies (origin=verify) are scaffolding, not measured sandboxes."""
+    trial = TrialResult(phase_wall_sec=4.0, valid=True)
+    lifetimes = [
+        {"sandbox_id": "s1", "origin": "prepare", "alive_sec": 10.0},
+        {"sandbox_id": "r1", "origin": "request", "alive_sec": 2.0},
+        {"sandbox_id": "v1", "origin": "verify", "alive_sec": 100.0},
+        {"sandbox_id": "w1", "origin": "warmup", "alive_sec": 50.0},
+    ]
+    summary = aggregate_trials([trial], operation="snapshot", lifetimes=lifetimes)
+    assert summary["sandbox_count"] == 2
+    assert summary["sandbox_alive_sec"]["p99"] == 10.0
+    assert summary["sec_per_sandbox"] == 2.0

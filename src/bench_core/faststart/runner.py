@@ -26,6 +26,7 @@ from bench_core.faststart.artifacts import (
     write_trial_artifacts,
 )
 from bench_core.faststart.config import op_body, workload_for
+from bench_core.faststart.executor import MARKER_EXEC_TIMEOUT_SEC
 from bench_core.faststart.model import Isolation, OPERATIONS, Trial
 from bench_core.faststart.preflight import _build_provider, _capability_matrix, _provider_class
 from bench_core.faststart.process import run_child
@@ -55,7 +56,12 @@ def _estimate(suite, plan: list[Trial]) -> dict:
         body = op_body(suite, trial)
         recycle = body.get("recycle")
         keeps_products = not (recycle if recycle is not None else op.default_recycle)
-        products = trial.requests if keeps_products else min(trial.requests, trial.concurrency)
+        # snapshot creates a checkpoint, rollback/pause/resume reuse a source
+        # already counted in slots: only create/restore/clone add sandboxes.
+        if op.verb.value in ("create", "restore", "clone"):
+            products = trial.requests if keeps_products else min(trial.requests, trial.concurrency)
+        else:
+            products = 0
         peak = trial.slots + products if trial.slots else products
         if trial.warmup.enabled and trial.warmup.requests > 0:
             warmup_requests += int(trial.warmup.requests)
@@ -255,6 +261,35 @@ def _run_plan(suite, plan: list[Trial], out: Path, args, estimate: dict) -> int:
     return 0
 
 
+def _child_timeout_sec(suite, trial: Trial) -> float:
+    """Parent-side kill budget for one trial subprocess.
+
+    The child's wall time is warm-up window + prepare + measured window + hold
+    + verification + teardown (+ scoped cleanup on timeout); budgeting only
+    ``trial_sec + child_startup_sec`` kills the child mid-teardown on any
+    timeout and loses the whole summary.
+    """
+    t = trial.timeouts
+    per_phase = t.trial_sec + min(2.0, max(0.0, t.teardown_sec)) + 2 * t.teardown_sec
+    budget = t.child_startup_sec + per_phase
+    if trial.warmup.enabled and int(trial.warmup.requests) > 0:
+        budget += per_phase
+    body = op_body(suite, trial)
+    budget += max(0.0, float(body.get("hold_sec", 0.0) or 0.0))
+    if trial.slots:
+        budget += trial.slots * (t.request_sec + MARKER_EXEC_TIMEOUT_SEC)
+    op = OPERATIONS[trial.operation]
+    if trial.verification.mode != "none" and op.verify_check.value != "none":
+        targets = trial.requests
+        if trial.verification.mode == "sample":
+            targets = min(trial.verification.samples, trial.requests)
+        per_target = t.request_sec + MARKER_EXEC_TIMEOUT_SEC
+        if op.verify_check.value == "resume":
+            per_target += trial.readiness.timeout_sec
+        budget += max(0, targets) * per_target
+    return budget
+
+
 def _trial_payload(suite, trial: Trial, run_id: str, trial_id: str) -> dict:
     body = op_body(suite, trial)
     return {
@@ -294,6 +329,10 @@ def _run_trial_subprocess(
     suite, trial: Trial, trial_dir: Path, run_id: str, trial_id: str, *, log_level: str = "info"
 ) -> dict:
     trial_dir.mkdir(parents=True, exist_ok=True)
+    # A reused --output-root must not adopt a previous run's artifacts when the
+    # child dies before writing fresh ones.
+    for stale in ("summary.json", "sandboxes.csv", "ops.jsonl"):
+        (trial_dir / stale).unlink(missing_ok=True)
     payload = _trial_payload(suite, trial, run_id, trial_id)
     # IPC only: the resolved trial is handed to the child through a temp file
     # that is removed once the child exits (the run-root plan.json already
@@ -318,7 +357,7 @@ def _run_trial_subprocess(
         rc = run_child(
             cmd,
             trial_dir / "driver.log",
-            trial.timeouts.trial_sec + trial.timeouts.child_startup_sec,
+            _child_timeout_sec(suite, trial),
             trial.timeouts.interrupt_grace_sec,
             env=env,
         )
@@ -330,6 +369,16 @@ def _run_trial_subprocess(
         summary["valid"] = bool(summary.get("valid")) and rc == 0
         if rc != 0 and summary.get("valid") is False:
             summary["invalid_reason"] = summary.get("invalid_reason") or f"child_exit_{rc}"
+        if rc < 0:
+            # The child was killed (deadline/interrupt), possibly after writing
+            # its summary but before teardown finished: the parent owns the
+            # kill boundary and reaps the child's tagged sandboxes by tags.
+            logger.warning("trial %s: child exited rc=%s; reaping by tags", trial_id, rc)
+            _scoped_cleanup(
+                suite.provider,
+                suite,
+                {"managed_by": "faststart-bench", "run_id": run_id, "trial_id": trial_id},
+            )
         summary.update(_cleanup_flags(suite))
         return summary
     logger.error("trial %s: child exited rc=%s without a summary; reaping by tags", trial_id, rc)

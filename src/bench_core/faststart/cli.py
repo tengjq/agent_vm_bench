@@ -23,6 +23,7 @@ from bench_core.faststart import child, runner
 from bench_core.faststart.config import _boot_spec, expand_plan, load_suite, validate_suite
 from bench_core.faststart.model import OPERATIONS, Warmup
 from bench_core.faststart.preflight import (
+    ProviderUnavailableError,
     _build_provider,
     _capability_matrix,
     _preflight_boot,
@@ -121,13 +122,30 @@ def main(argv: list[str] | None = None) -> int:
     if not args.suite:
         logger.error("--suite is required unless --run-trial is used")
         return 2
-    suite = load_suite(args.suite)
+    try:
+        suite = load_suite(args.suite)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
     if args.provider:
         suite.provider = args.provider
+    # Validate the provider BEFORE deriving its boot spec: an unknown or
+    # unavailable provider must get the clear message, not a "no template"
+    # ValueError from _boot_spec.
+    try:
+        provider_cls = _provider_class(suite.provider)
+    except ProviderUnavailableError as exc:
+        logger.error("%s", exc)
+        return 2
+    if args.provider:
         # Re-derive the boot spec from the overridden provider's block: the
         # shipped suite defaults to fake, and switching to a real backend must
         # pick THAT backend's template/image, not the fake block's.
-        suite.boot = _boot_spec(suite.raw, suite.provider)
+        try:
+            suite.boot = _boot_spec(suite.raw, suite.provider)
+        except ValueError as exc:
+            logger.error("%s", exc)
+            return 2
     if args.isolation:
         suite.isolation = args.isolation
     if args.max_live is not None:
@@ -147,28 +165,28 @@ def main(argv: list[str] | None = None) -> int:
             if OPERATIONS[name].verify_check.value != "none":
                 for body in bodies:
                     body.setdefault("verify", "sample")
-    validate_suite(suite)
+    try:
+        validate_suite(suite)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
     # Boot-field preflight: a template/image/resources field the provider
     # cannot honor is a hard error -- a benchmark must not silently measure a
     # different shape.
-    provider_cls = _provider_class(suite.provider)
     _preflight_boot(suite, provider_cls)
-    plan = expand_plan(
-        suite,
-        operations=_csv_list(args.operations),
-        concurrency=_int_list(args.concurrency),
-        repeats=args.repeats,
-    )
+    try:
+        plan = expand_plan(
+            suite,
+            operations=_csv_list(args.operations),
+            concurrency=_int_list(args.concurrency),
+            repeats=args.repeats,
+        )
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
     if not plan:
         logger.error("plan is empty: check --operations/--concurrency filters")
         return 2
-    estimate = runner._estimate(suite, plan)
-    if suite.max_live is not None and estimate["live_peak"] > suite.max_live:
-        logger.error("estimated live peak %s exceeds max_live %s", estimate["live_peak"], suite.max_live)
-        return 2
-    out = Path(args.output_root or f"results/faststart/run-{time.strftime('%Y%m%d-%H%M%S')}")
-    out.mkdir(parents=True, exist_ok=True)
-
     matrix = _capability_matrix(suite, plan)
     supported = {name for name, info in matrix.items() if info["supported"]}
     unsupported = sorted({t.operation for t in plan} - supported)
@@ -178,6 +196,15 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         logger.warning("skipping unsupported operations for %s: %s", suite.provider, unsupported)
         plan = [t for t in plan if t.operation in supported]
+        if not plan:
+            logger.error("plan is empty after skipping unsupported operations for %s", suite.provider)
+            return 2
+    estimate = runner._estimate(suite, plan)
+    if suite.max_live is not None and estimate["live_peak"] > suite.max_live:
+        logger.error("estimated live peak %s exceeds max_live %s", estimate["live_peak"], suite.max_live)
+        return 2
+    out = Path(args.output_root or f"results/faststart/run-{time.strftime('%Y%m%d-%H%M%S')}")
+    out.mkdir(parents=True, exist_ok=True)
     # Preflight AFTER the skip filter: a restore preflight failure must not
     # hard-fail a run whose restore trials were going to be skipped anyway.
     _preflight_semantics(suite, plan, provider_cls)

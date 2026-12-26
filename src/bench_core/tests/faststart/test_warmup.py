@@ -8,7 +8,7 @@ import pytest
 
 from bench_core.faststart.artifacts import aggregate_trials, flat_stats_row, write_report, write_trial_artifacts
 from bench_core.faststart.config import expand_plan, load_suite, resolve_warmup, validate_suite
-from bench_core.faststart.executor import run_trial
+from bench_core.faststart.executor import _warmup_requests, _warmup_workload, run_trial
 from bench_core.faststart.model import (
     OPERATIONS,
     Readiness,
@@ -119,6 +119,11 @@ def test_pause_warmup_uses_dedicated_source_and_keeps_measured_state():
     # One throwaway warm-up source + the measured source.
     assert origins.count("warmup_source") == 1
     assert origins.count("prepare") == 1
+    summary = aggregate_trials([result], operation="pause", concurrency=1, requests=1, lifetimes=verbs.lifetimes())
+    # The warm-up source is not a measured sandbox: count and lifetime stats
+    # cover only the measured source.
+    assert summary["sandbox_count"] == 1
+    assert summary["sandbox_alive_sec"]["min"] == summary["sandbox_alive_sec"]["max"]
 
 
 def test_warmup_failure_skips_every_measured_request():
@@ -158,6 +163,16 @@ def test_multi_image_warmup_round_robins_images():
     assert result.valid is True
     assert {r.image for r in result.warmup_results} == {"a", "b"}
     assert result.attempted == 4
+
+
+def test_multi_image_warmup_requests_mark_wave_minus_one():
+    """Warm-up requests are never cold/warm wave members, even when the measured
+    multi_image schedule uses image waves (flat=False)."""
+    op = OPERATIONS["multi_image"]
+    wl = Workload(concurrency=2, slots=0, requests=4, images=("a", "b"), replicas=2, flat=False)
+    wlw = _warmup_workload(op, wl, Warmup(True, 2, 2))
+    reqs = _warmup_requests(op, wl, wlw)
+    assert [r.wave for r in reqs] == [-1, -1]
 
 
 def test_disabled_warmup_keeps_legacy_trial_shape():
@@ -254,3 +269,10 @@ def test_cli_warmup_overrides(tmp_path):
     tuned = plan_for("--warmup", "3")
     assert tuned["enabled"] is True and tuned["requests"] == 3
     assert plan_for("--warmup", "0")["enabled"] is False
+
+
+def test_restore_independent_warmup_uses_one_source_per_request():
+    op = OPERATIONS["restore"]
+    wl = Workload(concurrency=2, slots=4, requests=4, restore_source="independent")
+    wlw = _warmup_workload(op, wl, Warmup(True, 4, 2))
+    assert wlw.slots == 4

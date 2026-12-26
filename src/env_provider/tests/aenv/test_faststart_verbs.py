@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+
 from env_provider import (
     CheckpointCapable,
     CloneCapable,
@@ -101,3 +103,64 @@ def test_probe_ready_false_skips_backend_readiness():
     inst = provider.create_one(1, profile=CreateProfile(template="t1"), probe_ready=False)
     assert inst.template == "t1"
     assert not recorded
+
+
+def _snapshot_provider(info):
+    provider = AenvProvider.__new__(AenvProvider)  # bypass __init__: no SDK/config needed
+    handle = type("H", (), {"create_snapshot": lambda self: info})()
+    state = type("S", (), {"sandbox_obj": handle})()
+    provider._manager = type("M", (), {"sandbox_states": {1: state}})()
+    return provider
+
+
+def test_snapshot_prefers_snapshot_id_then_id():
+    inst = type("I", (), {"index": 1})()
+    provider = _snapshot_provider(type("Info", (), {"snapshot_id": None, "id": "snap-2"})())
+    assert provider.snapshot(inst) == "snap-2"
+
+
+def test_snapshot_without_id_fails_loudly():
+    inst = type("I", (), {"index": 1})()
+    provider = _snapshot_provider(type("Info", (), {})())
+    with pytest.raises(RuntimeError, match="no snapshot id"):
+        provider.snapshot(inst)
+
+
+def test_create_from_snapshot_routes_through_manager_create_single():
+    from env_provider._base import BackendCreationMetrics
+
+    provider = AenvProvider.__new__(AenvProvider)  # bypass __init__: no SDK/config needed
+    calls = {}
+
+    class _FakeManager:
+        _noun = "Sandbox"
+
+        def __init__(self):
+            self._states = {}
+            self._slot_templates = {}
+
+        def _new_state(self, index):
+            state = type("S", (), {})()
+            state.index = index
+            state.sandbox_id = index
+            state.creation_metrics = BackendCreationMetrics()
+            state.is_alive = True
+            state.warmup_done = False
+            state.sandbox_obj = None
+            return state
+
+        def _create_single(self, state, *, metadata=None, template=None):
+            calls["template"] = template
+            calls["metadata"] = metadata
+            state.sandbox_obj = type("H", (), {"sandbox_id": "sbx-2"})()
+            return {"success": True, "create_elapsed": 0.01, "error": "", "template": template}
+
+        def _handle_of(self, state):
+            return state.sandbox_obj
+
+    provider._manager = _FakeManager()
+    provider._config = type("C", (), {"pin_cpus": None, "ccl_bind": False, "numa_bind": None})()
+    inst = provider.create_from_snapshot("snap-9", 5, metadata={"a": "b"}, probe_ready=False)
+    assert calls == {"template": "snap-9", "metadata": {"a": "b"}}
+    assert inst.template == "snap-9"
+    assert inst.id == "sbx-2"
