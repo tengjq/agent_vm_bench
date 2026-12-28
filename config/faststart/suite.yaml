@@ -29,14 +29,14 @@ warmup:                   # before each trial's timed window, warm up the SAME o
 max_live: null            # optional: refuse to run when the estimated live peak exceeds this
 # base_config: "bench.yaml" # optional: provider connection blocks in an external YAML
 #                           #   (same shape as bench-core); inline blocks here win
-# templates: ["tpl-a", "tpl-b"]  # optional multi-template axis: Cartesian product over
-#                                #   non-multi_image operations; each trial pins one template
-#                                #   (summary/sandboxes carry a template column)
+# templates: ["tpl-a", "tpl-b"]  # optional template axis: backend-registered template names,
+#                                #   Cartesian product over non-multi_image operations; each
+#                                #   trial pins one template (summary/sandboxes carry a column)
 
 # ================== provider connection blocks (only the selected one is read) ==================
 
 fake:                     # default backend (Tier 0): in-memory simulation, no SDK/credentials
-  template: "1vcpu-1gib"
+  template: "fake-template"  # placeholder; fake accepts any value, real backends need a registered template
 
 aenv:                     # AENV service (E2B-compatible REST), local :8000
   template: "swerebench-arm64-aftership-clickhouse-sql-parser"

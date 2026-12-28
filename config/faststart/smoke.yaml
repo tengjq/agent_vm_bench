@@ -15,8 +15,8 @@ warmup:
   enabled: false          # Tier-0 toolchain smoke stays minimal; suite.yaml enables it
 
 fake:
-  template: "1vcpu-1gib"  # the template the create-style ops boot (fake ignores the value;
-                          # multi_image reads its images from smoke-images.txt instead)
+  template: "fake-template"  # the template the create-style ops boot (fake accepts any name;
+                             # multi_image reads its images from smoke-images.txt instead)
 
 operations:               # all 8 operations, tiny scale
   create:

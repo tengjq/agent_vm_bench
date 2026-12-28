@@ -210,12 +210,12 @@ Validation is operation-table-driven and fails fast: `hold_sec` only on pause/re
 
 `warmup` is a same-operation pre-phase: before a trial's timed window, the driver runs the trial's own operation (create → create, snapshot → snapshot, pause → pause, ...) once or `requests` times in the same child process and on the same client, using throwaway sources (create/clone/restore products are recycled immediately; source-based operations get a dedicated warm-up source). It warms connections and the backend path and never enters any measured statistic: warm-up calls are flagged in `ops.jsonl`, their sandboxes carry `origin=warmup` / `warmup_source` in `sandboxes.csv`, and `stats.csv` / `report.txt` show the `warmup_*` fields marked as excluded. A failed warm-up invalidates the trial and no measured request starts (the reference lifecycle harness behaves the same). Cost: one extra same-op call per trial; `auto/auto` roughly doubles the trial. For comparisons against control-plane-only harnesses, run with warm-up on, `readiness.enabled: false`, and `requests == concurrency`; `--warmup N` / `--no-warmup` override the suite.
 
-### Multiple specs with the template axis
+### Multiple templates with the template axis
 
-A top-level `templates:` list multiplies every non-multi_image operation by the template axis (Cartesian product); each trial pins one template and `plan.json` / `summary.csv` / `stats.csv` / `sandboxes.csv` carry a `template` column:
+A top-level `templates:` list multiplies every non-multi_image operation by the template axis (Cartesian product); each trial pins one template and `plan.json` / `summary.csv` / `stats.csv` / `sandboxes.csv` carry a `template` column. These are backend template names, not spec strings: list templates registered on your backend (`GET /templates` -> `names` for aenv). To compare specs, register one template per spec on the backend and list their names here -- aenv has no client-side CPU/memory override, the spec is baked into the template.
 
 ```yaml
-templates: ["1vcpu-1gib", "2vcpu-2gib", "2vcpu-4gib"]
+templates: ["tpl-a", "tpl-b", "tpl-c"]   # registered template names (placeholders here)
 operations:
   create:
     concurrency: [1, 10]

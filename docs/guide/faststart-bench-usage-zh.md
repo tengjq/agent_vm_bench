@@ -206,12 +206,12 @@ verification:                              # default_mode: none|sample|all, samp
 
 `warmup` 是“同操作预热”：每个 trial 计时前，驱动在同一个子进程、同一个 client 上，把本 trial 要测的操作（create→create、snapshot→snapshot、pause→pause…）先执行 1 次或 `requests` 次；预热使用一次性源/产物（create/clone/restore 产物立即回收，snapshot/pause/resume 用专用源），只负责把连接和后端路径暖起来，**不计入任何测量统计**：ops.jsonl 里的预热行带 `warmup` 标记，sandboxes.csv 的 origin 为 `warmup`/`warmup_source`，stats.csv / report.txt 的 `warmup_*` 字段标注 excluded。预热失败 → 该 trial 直接 invalid，不发任何测量请求（与参考 lifecycle harness 一致）。成本：每 trial 多一次同操作调用；`auto/auto` 约等于翻倍。和只测控制面的工具对比时：预热开、`readiness.enabled: false`、`requests == concurrency`；`--warmup N` / `--no-warmup` 可覆盖 suite。
 
-### 多规格：模板轴（templates）
+### 多模板：模板轴（templates）
 
-顶层 `templates:` 列表会让所有非 multi_image 操作按模板轴做笛卡尔积；每个 trial 固定一个模板，`plan.json` / `summary.csv` / `stats.csv` / `sandboxes.csv` 都有 `template` 列：
+顶层 `templates:` 列表会让所有非 multi_image 操作按模板轴做笛卡尔积；每个 trial 固定一个模板，`plan.json` / `summary.csv` / `stats.csv` / `sandboxes.csv` 都有 `template` 列。这里是后端注册的模板名，不是规格字符串：填后端已注册的模板名（aenv 为 `GET /templates` 的 `names`）。要对比规格，先在服务端按规格各注册一个模板、再把这些注册名列在这里——aenv 没有客户端侧的 CPU/内存覆盖参数，规格烘焙在模板里。
 
 ```yaml
-templates: ["1vcpu-1gib", "2vcpu-2gib", "2vcpu-4gib"]
+templates: ["tpl-a", "tpl-b", "tpl-c"]   # 后端注册的模板名（这里是占位）
 operations:
   create:
     concurrency: [1, 10]
