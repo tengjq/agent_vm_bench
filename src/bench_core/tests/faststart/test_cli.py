@@ -521,13 +521,17 @@ def test_preflight_import_registers_faststart_workflow():
     import os
     import subprocess
     import sys
+    from pathlib import Path
 
+    # Prepend this checkout's src: a subprocess does not inherit pytest's
+    # pythonpath setting and could otherwise import another installed checkout.
+    src = str(Path(__file__).resolve().parents[3])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH")) if p)
     code = (
         "import bench_core.faststart.preflight;"
         "from bench_core.workflow_registry import WORKFLOW_REGISTRY;"
         "assert 'faststart' in WORKFLOW_REGISTRY"
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=dict(os.environ)
-    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr
